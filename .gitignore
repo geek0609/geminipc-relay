@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+geminipc-relay
+geminipc-relay.exe
+*.test
+
+# Local database & env files
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+
+# Site-specific cluster manifests and credentials
+/deploy/
+*.pem
+*.key
+*.sqlite*

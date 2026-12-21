@@ -1,0 +1,577 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	authSessionTTL  = 10 * time.Minute
+	pollIntervalSec = 2
+	authCookieName  = "geminipc_auth"
+)
+
+var validMachineID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
+
+type Server struct {
+	store        *Store
+	prov         *Provisioner
+	google       GoogleAuth
+	apiBaseURL   string
+	cookieSecret []byte
+	secureCookie bool
+
+	startLimit *rateLimiter
+	pollLimit  *rateLimiter
+}
+
+func NewServer(store *Store, prov *Provisioner, google GoogleAuth, apiBaseURL, cookieSecret string) *Server {
+	base := strings.TrimRight(apiBaseURL, "/")
+	return &Server{
+		store:        store,
+		prov:         prov,
+		google:       google,
+		apiBaseURL:   base,
+		cookieSecret: []byte(cookieSecret),
+		secureCookie: strings.HasPrefix(base, "https://"),
+		startLimit:   newRateLimiter(15, time.Minute),
+		pollLimit:    newRateLimiter(90, time.Minute),
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /v1/auth/start", s.handleAuthStartAPI)
+	mux.HandleFunc("POST /v1/auth/poll", s.handleAuthPollAPI)
+	mux.HandleFunc("GET /auth/start", s.handleBrowserStart)
+	mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
+	mux.HandleFunc("POST /auth/approve", s.handleBrowserApprove)
+	mux.HandleFunc("POST /v1/tunnels/connect", s.handleTunnelConnect)
+	mux.HandleFunc("POST /v1/tunnels/unlink", s.handleTunnelUnlink)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAuthStartAPI(w http.ResponseWriter, r *http.Request) {
+	if !s.startLimit.allow(clientIP(r)) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, 429, map[string]string{"error": "too many login attempts; wait a minute and try again"})
+		return
+	}
+	var req struct {
+		MachineID     string `json:"machine_id"`
+		MachineLabel  string `json:"machine_label"`
+		CodeChallenge string `json:"code_challenge"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if !validMachineID.MatchString(req.MachineID) {
+		writeJSON(w, 400, map[string]string{"error": "invalid machine_id"})
+		return
+	}
+	if len(req.CodeChallenge) < 32 || len(req.CodeChallenge) > 128 {
+		writeJSON(w, 400, map[string]string{"error": "invalid code_challenge"})
+		return
+	}
+	label := sanitizeLabel(req.MachineLabel)
+	now := time.Now().UTC()
+	sess := AuthSession{
+		LoginID:       randomHex(16),
+		UserCode:      randomUserCode(),
+		MachineID:     req.MachineID,
+		MachineLabel:  label,
+		CodeChallenge: req.CodeChallenge,
+		OAuthState:    randomHex(16),
+		CSRFToken:     randomHex(16),
+		Status:        "pending",
+		ExpiresAt:     now.Add(authSessionTTL),
+		CreatedAt:     now,
+	}
+	if err := s.store.CreateAuthSession(r.Context(), sess); err != nil {
+		log.Printf("auth/start create session: %v", err)
+		writeJSON(w, 500, map[string]string{"error": "could not start sign-in"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"login_id":      sess.LoginID,
+		"user_code":     sess.UserCode,
+		"auth_url":      s.apiBaseURL + "/auth/start?id=" + sess.LoginID,
+		"expires_in":    int(authSessionTTL.Seconds()),
+		"poll_interval": pollIntervalSec,
+	})
+}
+
+func (s *Server) handleBrowserStart(w http.ResponseWriter, r *http.Request) {
+	loginID := strings.TrimSpace(r.URL.Query().Get("id"))
+	sess, err := s.store.GetAuthSession(r.Context(), loginID)
+	if err != nil || time.Now().UTC().After(sess.ExpiresAt) || (sess.Status != "pending" && sess.Status != "google_verified") {
+		renderHTML(w, 400, "Link expired", "This sign-in link has expired or was already used. Start geminipc again in your terminal.")
+		return
+	}
+	s.setSignedCookie(w, sess.LoginID+"."+sess.OAuthState)
+	http.Redirect(w, r, s.google.AuthURL(sess.OAuthState), http.StatusFound)
+}
+
+func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	if errParam := r.URL.Query().Get("error"); errParam != "" {
+		renderHTML(w, 400, "Sign-in cancelled", "Google sign-in was cancelled. You can close this tab.")
+		return
+	}
+	state := r.URL.Query().Get("state")
+	code := r.URL.Query().Get("code")
+	if state == "" || code == "" {
+		renderHTML(w, 400, "Invalid callback", "Missing OAuth parameters. Start geminipc again in your terminal.")
+		return
+	}
+	sess, err := s.store.GetAuthSessionByState(r.Context(), state)
+	if err != nil || time.Now().UTC().After(sess.ExpiresAt) {
+		renderHTML(w, 400, "Link expired", "This sign-in session expired. Start geminipc again in your terminal.")
+		return
+	}
+	cookieVal, ok := s.readSignedCookie(r)
+	if !ok || !hmac.Equal([]byte(cookieVal), []byte(sess.LoginID+"."+sess.OAuthState)) {
+		renderHTML(w, 400, "Browser check failed", "Please open the sign-in link directly in this browser and try again.")
+		return
+	}
+
+	ident, err := s.google.ExchangeAndVerify(r.Context(), code)
+	if err != nil {
+		log.Printf("google callback verify failed: %v", err)
+		renderHTML(w, 400, "Google sign-in failed", "Could not verify your Google account. Make sure your account has a verified email address.")
+		return
+	}
+	user, err := s.store.UpsertUser(r.Context(), ident.Sub, ident.Email)
+	if err != nil {
+		log.Printf("upsert user: %v", err)
+		renderHTML(w, 500, "Server error", "Could not save your account. Please try again.")
+		return
+	}
+	if user.DisabledAt != "" {
+		renderHTML(w, 403, "Account disabled", "This Google account is not allowed to use this service.")
+		return
+	}
+	updated, err := s.store.MarkAuthSessionGoogleVerified(r.Context(), sess.LoginID, ident.Sub, ident.Email)
+	if err != nil || !updated {
+		renderHTML(w, 400, "Link expired", "This sign-in session is no longer valid. Start geminipc again.")
+		return
+	}
+	renderApprovePage(w, sess.LoginID, sess.CSRFToken, sess.UserCode, sess.MachineLabel, ident.Email)
+}
+
+func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		renderHTML(w, 400, "Invalid request", "Could not read form data.")
+		return
+	}
+	loginID := r.PostFormValue("login_id")
+	csrf := r.PostFormValue("csrf_token")
+	decision := r.PostFormValue("decision")
+
+	sess, err := s.store.GetAuthSession(r.Context(), loginID)
+	if err != nil || time.Now().UTC().After(sess.ExpiresAt) || sess.Status != "google_verified" {
+		renderHTML(w, 400, "Link expired", "This sign-in session has expired or was already completed.")
+		return
+	}
+	cookieVal, ok := s.readSignedCookie(r)
+	if !ok || !hmac.Equal([]byte(cookieVal), []byte(sess.LoginID+"."+sess.OAuthState)) || !hmac.Equal([]byte(csrf), []byte(sess.CSRFToken)) {
+		renderHTML(w, 403, "Session mismatch", "Could not verify your browser session. Start geminipc again.")
+		return
+	}
+	s.clearCookie(w)
+
+	if decision != "approve" {
+		_, _ = s.store.DecideAuthSession(r.Context(), sess.LoginID, "denied")
+		renderHTML(w, 200, "Sign-in denied", "This computer was not connected. You can close this tab.")
+		return
+	}
+	ok, err = s.store.DecideAuthSession(r.Context(), sess.LoginID, "approved")
+	if err != nil || !ok {
+		renderHTML(w, 400, "Already handled", "This sign-in request was already processed or expired.")
+		return
+	}
+	renderPage(w, 200, pageData{Title: "Sign-in approved", State: "success", Email: sess.Email, Body: "Close this tab and return to your terminal to finish connecting."})
+}
+
+func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
+	if !s.pollLimit.allow(clientIP(r)) {
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, 429, map[string]string{"error": "polling too fast"})
+		return
+	}
+	var req struct {
+		LoginID      string `json:"login_id"`
+		CodeVerifier string `json:"code_verifier"`
+		OriginPort   int    `json:"origin_port"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid request body"})
+		return
+	}
+	sess, err := s.store.GetAuthSession(r.Context(), req.LoginID)
+	if err != nil {
+		writeJSON(w, 404, map[string]string{"status": "expired", "error": "sign-in session not found"})
+		return
+	}
+	// Verify PKCE before revealing status beyond pending/expired.
+	sum := sha256.Sum256([]byte(req.CodeVerifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	if !hmac.Equal([]byte(challenge), []byte(sess.CodeChallenge)) {
+		writeJSON(w, 403, map[string]string{"error": "invalid code_verifier"})
+		return
+	}
+	if time.Now().UTC().After(sess.ExpiresAt) {
+		writeJSON(w, 410, map[string]string{"status": "expired", "error": "sign-in timed out"})
+		return
+	}
+	switch sess.Status {
+	case "pending", "google_verified":
+		writeJSON(w, 202, map[string]string{"status": "pending"})
+		return
+	case "denied":
+		writeJSON(w, 403, map[string]string{"status": "denied", "error": "sign-in was denied in the browser"})
+		return
+	case "consumed":
+		writeJSON(w, 410, map[string]string{"status": "expired", "error": "sign-in session was already used"})
+		return
+	case "approved":
+	default:
+		writeJSON(w, 400, map[string]string{"error": "invalid session state"})
+		return
+	}
+
+	consumed, err := s.store.ConsumeAuthSession(r.Context(), sess.LoginID)
+	if err != nil || !consumed {
+		writeJSON(w, 410, map[string]string{"status": "expired", "error": "sign-in session was already used"})
+		return
+	}
+
+	res, err := s.prov.EnsureProvisioned(r.Context(), sess.GoogleSub, sess.MachineID, sess.MachineLabel, req.OriginPort, true)
+	if err != nil {
+		// Reopen session on transient upstream/concurrency failures so the CLI poll can retry seamlessly.
+		var pe PauseError
+		if errors.As(err, &pe) || errors.Is(err, ErrClaimLost) ||
+			(!errors.Is(err, ErrMachineLimitReached) && !errors.Is(err, ErrZoneCapacityReached) && !errors.Is(err, ErrUserDisabled)) {
+			s.store.ReopenAuthSession(r.Context(), sess.LoginID)
+		}
+		s.writeProvisionError(w, err)
+		return
+	}
+
+	relayToken := "gpc_" + randomHex(32)
+	if err := s.store.SetMachineTokenHash(r.Context(), sess.GoogleSub, sess.MachineID, hashToken(relayToken)); err != nil {
+		log.Printf("save token hash: %v", err)
+		writeJSON(w, 500, map[string]string{"error": "could not save machine token"})
+		return
+	}
+
+	log.Printf("provisioned login email=%s host=%s reused=%v", sess.Email, res.Hostname, res.Reused)
+	writeJSON(w, 200, map[string]any{
+		"status":       "approved",
+		"email":        sess.Email,
+		"hostname":     res.Hostname,
+		"relay_token":  relayToken,
+		"tunnel_token": res.TunnelToken,
+	})
+}
+
+func (s *Server) authenticateMachine(r *http.Request) (Machine, User, int, string) {
+	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return Machine{}, User{}, 401, "missing bearer token; run geminipc login"
+	}
+	m, u, err := s.store.LookupMachineByTokenHash(r.Context(), hashToken(token))
+	if errors.Is(err, ErrUserDisabled) {
+		return Machine{}, User{}, 403, "this Google account has been disabled"
+	}
+	if err != nil {
+		return Machine{}, User{}, 401, "invalid or revoked sign-in; run geminipc login"
+	}
+	return m, u, 0, ""
+}
+
+func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
+	m, u, code, msg := s.authenticateMachine(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	var req struct {
+		OriginPort int  `json:"origin_port"`
+		Recover    bool `json:"recover"`
+	}
+	_ = readJSON(w, r, &req)
+	res, err := s.prov.EnsureProvisioned(r.Context(), m.UserSub, m.MachineID, m.MachineLabel, req.OriginPort, !req.Recover)
+	if err != nil {
+		s.writeProvisionError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"email":        u.Email,
+		"hostname":     res.Hostname,
+		"tunnel_token": res.TunnelToken,
+	})
+}
+
+func (s *Server) handleTunnelUnlink(w http.ResponseWriter, r *http.Request) {
+	m, u, code, msg := s.authenticateMachine(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if err := s.prov.Unlink(r.Context(), m.UserSub, m.MachineID, true); err != nil {
+		var pe PauseError
+		if errors.As(err, &pe) {
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(pe.RetryAfter.Seconds())))))
+			writeJSON(w, 503, map[string]string{"error": pe.Error()})
+			return
+		}
+		log.Printf("unlink failed host=%s email=%s: %v", m.Hostname, u.Email, err)
+		writeJSON(w, 500, map[string]string{"error": "signed out locally, but cleanup on Cloudflare failed; it will be retried"})
+		return
+	}
+	log.Printf("unlinked email=%s host=%s", u.Email, m.Hostname)
+	writeJSON(w, 200, map[string]string{"status": "unlinked", "hostname": m.Hostname})
+}
+
+func (s *Server) writeProvisionError(w http.ResponseWriter, err error) {
+	var pe PauseError
+	switch {
+	case errors.As(err, &pe):
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(pe.RetryAfter.Seconds())))))
+		writeJSON(w, 503, map[string]string{"error": pe.Error()})
+	case errors.Is(err, ErrMachineLimitReached):
+		writeJSON(w, 403, map[string]string{"error": err.Error() + ". Run geminipc logout on an unused computer to free a slot."})
+	case errors.Is(err, ErrZoneCapacityReached):
+		writeJSON(w, 503, map[string]string{"error": "subdomain capacity is currently full; try again later"})
+	case errors.Is(err, ErrUserDisabled):
+		writeJSON(w, 403, map[string]string{"error": "this Google account is disabled"})
+	case errors.Is(err, ErrClaimLost):
+		writeJSON(w, 409, map[string]string{"error": "concurrent update in progress; please retry"})
+	default:
+		log.Printf("provision error: %v", err)
+		writeJSON(w, 502, map[string]string{"error": "could not provision tunnel right now; try again in a moment"})
+	}
+}
+
+// --- Cookie, crypto, HTML, and rate-limiting helpers ---
+
+func (s *Server) signCookieValue(val string) string {
+	mac := hmac.New(sha256.New, s.cookieSecret)
+	mac.Write([]byte("cookie:" + val))
+	return val + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) setSignedCookie(w http.ResponseWriter, val string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    s.signCookieValue(val),
+		Path:     "/auth/",
+		MaxAge:   int(authSessionTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   s.secureCookie,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) clearCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    "",
+		Path:     "/auth/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   s.secureCookie,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) readSignedCookie(r *http.Request) (string, bool) {
+	c, err := r.Cookie(authCookieName)
+	if err != nil {
+		return "", false
+	}
+	idx := strings.LastIndex(c.Value, ".")
+	if idx <= 0 {
+		return "", false
+	}
+	val := c.Value[:idx]
+	expected := s.signCookieValue(val)
+	if !hmac.Equal([]byte(c.Value), []byte(expected)) {
+		return "", false
+	}
+	return val, true
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func randomUserCode() string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	out := make([]byte, 9)
+	for i := range 8 {
+		pos := i
+		if i >= 4 {
+			pos = i + 1
+		}
+		out[pos] = alphabet[int(b[i])%len(alphabet)]
+	}
+	out[4] = '-'
+	return string(out)
+}
+
+func sanitizeLabel(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r <= 0x7e && b.Len() < 64 {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "this computer"
+	}
+	return b.String()
+}
+
+func clientIP(r *http.Request) string {
+	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+		return cfIP
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if len(bytesTrimSpace(data)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+//go:embed signin.html
+var signInHTML string
+
+var signInPage = template.Must(template.New("signin").Parse(signInHTML))
+
+type pageData struct {
+	Title, Body, State                     string
+	LoginID, CSRFToken, Code, Label, Email string
+}
+
+func renderPage(w http.ResponseWriter, status int, data pageData) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if err := signInPage.Execute(w, data); err != nil {
+		log.Printf("render sign-in: %v", err)
+	}
+}
+
+func renderHTML(w http.ResponseWriter, status int, title, body string) {
+	renderPage(w, status, pageData{Title: title, Body: body, State: "notice"})
+}
+
+func renderApprovePage(w http.ResponseWriter, loginID, csrfToken, userCode, label, email string) {
+	renderPage(w, 200, pageData{Title: "Confirm sign-in", State: "verify", LoginID: loginID, CSRFToken: csrfToken, Code: userCode, Label: label, Email: email})
+}
+
+type rateLimiter struct {
+	mu      sync.Mutex
+	max     int
+	window  time.Duration
+	entries map[string][]time.Time
+}
+
+func newRateLimiter(max int, window time.Duration) *rateLimiter {
+	return &rateLimiter{max: max, window: window, entries: map[string][]time.Time{}}
+}
+
+func (l *rateLimiter) allow(key string) bool {
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) > 2000 {
+		for k, times := range l.entries {
+			if len(times) == 0 || times[len(times)-1].Before(cutoff) {
+				delete(l.entries, k)
+			}
+		}
+	}
+	kept := l.entries[key][:0]
+	for _, t := range l.entries[key] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= l.max {
+		l.entries[key] = kept
+		return false
+	}
+	l.entries[key] = append(kept, now)
+	return true
+}

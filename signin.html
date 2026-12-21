@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · geminipc</title>
+<style>
+* { box-sizing:border-box }
+body {
+  margin:0; min-height:100vh; min-height:100svh; display:grid; place-items:center;
+  padding:28px 16px; color:#f2f7ff; background:#090e16;
+  background-image:radial-gradient(ellipse at 50% 30%,#15364388,transparent 65%),
+    radial-gradient(#263240 0.8px,transparent 1px);
+  background-size:auto,22px 22px;
+  font:16px/1.5 system-ui,sans-serif; text-align:center;
+}
+main { width:min(100%,460px); min-width:0; --accent:#70e7d7 }
+header { display:flex; align-items:center; justify-content:center; gap:10px;
+  font-size:21px; font-weight:650; letter-spacing:-.7px; margin-bottom:24px }
+svg { fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+header svg { color:var(--accent) }
+section {
+  background:linear-gradient(155deg,#182533,#101824 60%); border:1px solid #334253;
+  border-radius:24px; padding:clamp(22px,6vw,36px); box-shadow:0 22px 65px #0005;
+  overflow-wrap:anywhere;
+}
+h1 { font-size:clamp(25px,6vw,30px); line-height:1.2; letter-spacing:-1px; margin:0 0 12px }
+p { margin:0; color:#b7c6d7; font-size:15px; text-wrap:pretty }
+code {
+  display:block; margin:24px 0; border:1px solid #29535b; border-radius:14px; padding:18px 0;
+  background:#0a171f; color:var(--accent); font:600 clamp(22px,7vw,34px)/1.3 Consolas,monospace;
+  letter-spacing:.1em; user-select:all;
+}
+dl { margin:0 0 26px; font-size:14px }
+dl div { display:flex; gap:12px; justify-content:space-between; padding:11px 0 }
+dl div+div { border-top:1px solid #2a3746 }
+dt { display:flex; align-items:center; gap:8px; color:#afbed0 }
+dd { text-align:right; margin:0; font-weight:550 }
+form { display:grid; grid-template-columns:2fr 3fr; gap:12px }
+button { font:600 15px system-ui,sans-serif; min-height:48px; padding:10px; border-radius:12px;
+  color:inherit; border:1px solid #415064; background:#1b2838; cursor:pointer }
+button:last-child { background:var(--accent); border-color:transparent; color:#072521 }
+button:hover { filter:brightness(1.13) }
+button:focus-visible { outline:3px solid white; outline-offset:4px }
+footer { font-size:13px; margin-top:20px; color:#a6b5c8 }
+.notice { --accent:#ffcb87 }
+.result { display:block; margin:0 auto 20px; color:var(--accent); stroke-width:1.5 }
+strong { display:block; margin:0 0 14px; color:var(--accent) }
+@media(max-width:380px) {
+  dl div { display:grid; gap:4px }
+  dd { text-align:left; padding-left:26px }
+  form { grid-template-columns:1fr 1fr }
+}
+</style>
+</head>
+<body>
+<main class="{{.State}}">
+  <header>
+    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+      <rect x="2" y="4" width="28" height="24" rx="6"/>
+      <path d="m9 12 4 4-4 4m8 0h6"/>
+    </svg>
+    geminipc
+  </header>
+  <section>
+    {{if ne .State "verify"}}
+    <svg class="result" width="58" height="58" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="14"/>
+      {{if eq .State "success"}}<path d="m9 16 5 5 9-10"/>{{else}}<path d="M16 9v8m0 5v.2"/>{{end}}
+    </svg>
+    {{end}}
+    <h1>{{.Title}}</h1>
+    {{if eq .State "verify"}}
+    <p>Approve only if this code matches the one in your terminal.</p>
+    <code>{{.Code}}</code>
+    <dl>
+      <div>
+        <dt><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/></svg>Google account</dt>
+        <dd><bdi>{{.Email}}</bdi></dd>
+      </div>
+      <div>
+        <dt><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>Computer</dt>
+        <dd><bdi>{{.Label}}</bdi></dd>
+      </div>
+    </dl>
+    <form method="POST" action="/auth/approve">
+      <input type="hidden" name="login_id" value="{{.LoginID}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button name="decision" value="deny">Cancel</button>
+      <button name="decision" value="approve">Approve</button>
+    </form>
+    {{else}}
+    {{if .Email}}<strong><bdi>{{.Email}}</bdi></strong>{{end}}
+    <p>{{.Body}}</p>
+    {{end}}
+  </section>
+  {{if eq .State "verify"}}<footer>Didn't start this sign-in? Choose Cancel.</footer>{{end}}
+</main>
+</body>
+</html>
