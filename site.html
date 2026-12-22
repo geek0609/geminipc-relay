@@ -82,6 +82,7 @@ footer { margin-top:48px; padding-top:20px; border-top:1px solid #2a3746; font-s
 <ul>
   <li><strong>Cloudflare</strong> runs the tunnels and DNS records and carries the traffic to this site and to your computer. It handles IP addresses and the web addresses of your computers. We don't send it your email address or Google account ID as part of setting up your tunnel.</li>
   <li><strong>Our hosting provider</strong> runs the server that stores the data above.</li>
+  <li><strong>A cloud storage provider</strong>, currently Google Drive, stores our encrypted backups. It can't read them.</li>
 </ul>
 <p>We share data with others only if the law requires it.</p>
 
@@ -89,7 +90,7 @@ footer { margin-top:48px; padding-top:20px; border-top:1px solid #2a3746; font-s
 <ul>
   <li>The tunnel and DNS record of a computer are removed after about {{.IdleDays}} days without a connection. The computer gets the same address when it returns.</li>
   <li>Computers that haven't connected for {{.InactiveMonths}} months are deleted, and so are accounts with no computers left that haven't been used for that long. We keep accounts with a ban or a custom limit until you ask us to delete them.</li>
-  <li>Deleted data can remain in backups until those backups are replaced.</li>
+  <li>We keep encrypted backups for up to 13 months. Data you delete stays in older backups until they expire. We use them only to recover from a failure.</li>
 </ul>
 
 <h2>Delete your data</h2>
