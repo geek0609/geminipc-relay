@@ -43,6 +43,8 @@ button:last-child { background:var(--accent); border-color:transparent; color:#0
 button:hover { filter:brightness(1.13) }
 button:focus-visible { outline:3px solid white; outline-offset:4px }
 footer { font-size:13px; margin-top:20px; color:#a6b5c8 }
+a { color:var(--accent) }
+.notice-text { font-size:13px; margin:0 0 20px }
 .notice { --accent:#ffcb87 }
 .result { display:block; margin:0 auto 20px; color:var(--accent); stroke-width:1.5 }
 strong { display:block; margin:0 0 14px; color:var(--accent) }
@@ -83,6 +85,7 @@ strong { display:block; margin:0 0 14px; color:var(--accent) }
         <dd><bdi>{{.Label}}</bdi></dd>
       </div>
     </dl>
+    <p class="notice-text">Approving saves your email address, Google account ID and this computer's name, to run your connection.{{if .HasPolicy}} See the <a href="/privacy" target="_blank">privacy policy</a>.{{end}}</p>
     <form method="POST" action="/auth/approve">
       <input type="hidden" name="login_id" value="{{.LoginID}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -94,7 +97,10 @@ strong { display:block; margin:0 0 14px; color:var(--accent) }
     <p>{{.Body}}</p>
     {{end}}
   </section>
-  {{if eq .State "verify"}}<footer>Didn't start this sign-in? Choose Cancel.</footer>{{end}}
+  <footer>
+    {{if eq .State "verify"}}Didn't start this sign-in? Choose Cancel.<br>{{end}}
+    {{if .HasPolicy}}<a href="/privacy" target="_blank">Privacy</a> · <a href="/terms" target="_blank">Terms</a>{{end}}
+  </footer>
 </main>
 </body>
 </html>

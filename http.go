@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -37,6 +38,7 @@ type Server struct {
 	apiBaseURL   string
 	cookieSecret []byte
 	secureCookie bool
+	site         siteInfo
 
 	startLimit *rateLimiter
 	pollLimit  *rateLimiter
@@ -59,6 +61,9 @@ func NewServer(store *Store, prov *Provisioner, google GoogleAuth, apiBaseURL, c
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /{$}", s.handlePage("home"))
+	mux.HandleFunc("GET /privacy", s.handlePage("privacy"))
+	mux.HandleFunc("GET /terms", s.handlePage("terms"))
 	mux.HandleFunc("POST /v1/auth/start", s.handleAuthStartAPI)
 	mux.HandleFunc("POST /v1/auth/poll", s.handleAuthPollAPI)
 	mux.HandleFunc("GET /auth/start", s.handleBrowserStart)
@@ -66,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /auth/approve", s.handleBrowserApprove)
 	mux.HandleFunc("POST /v1/tunnels/connect", s.handleTunnelConnect)
 	mux.HandleFunc("POST /v1/tunnels/unlink", s.handleTunnelUnlink)
+	mux.HandleFunc("POST /v1/account/delete", s.handleAccountDelete)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -135,63 +141,73 @@ func (s *Server) handleBrowserStart(w http.ResponseWriter, r *http.Request) {
 	loginID := strings.TrimSpace(r.URL.Query().Get("id"))
 	sess, err := s.store.GetAuthSession(r.Context(), loginID)
 	if err != nil || time.Now().UTC().After(sess.ExpiresAt) || (sess.Status != "pending" && sess.Status != "google_verified") {
-		renderHTML(w, 400, "Link expired", "This sign-in link has expired or was already used. Start geminipc again in your terminal.")
+		s.renderHTML(w, 400, "Link expired", "This sign-in link has expired or was already used. Start geminipc again in your terminal.")
 		return
 	}
 	s.setSignedCookie(w, sess.LoginID+"."+sess.OAuthState)
-	http.Redirect(w, r, s.google.AuthURL(sess.OAuthState), http.StatusFound)
+	http.Redirect(w, r, s.google.AuthURL(sess.OAuthState, s.nonce(sess.OAuthState)), http.StatusFound)
 }
 
 func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
-		renderHTML(w, 400, "Sign-in cancelled", "Google sign-in was cancelled. You can close this tab.")
+		s.renderHTML(w, 400, "Sign-in cancelled", "Google sign-in was cancelled. You can close this tab.")
 		return
 	}
 	state := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
 	if state == "" || code == "" {
-		renderHTML(w, 400, "Invalid callback", "Missing OAuth parameters. Start geminipc again in your terminal.")
+		s.renderHTML(w, 400, "Invalid callback", "Missing OAuth parameters. Start geminipc again in your terminal.")
 		return
 	}
 	sess, err := s.store.GetAuthSessionByState(r.Context(), state)
 	if err != nil || time.Now().UTC().After(sess.ExpiresAt) {
-		renderHTML(w, 400, "Link expired", "This sign-in session expired. Start geminipc again in your terminal.")
+		s.renderHTML(w, 400, "Link expired", "This sign-in session expired. Start geminipc again in your terminal.")
 		return
 	}
 	cookieVal, ok := s.readSignedCookie(r)
 	if !ok || !hmac.Equal([]byte(cookieVal), []byte(sess.LoginID+"."+sess.OAuthState)) {
-		renderHTML(w, 400, "Browser check failed", "Please open the sign-in link directly in this browser and try again.")
+		s.renderHTML(w, 400, "Browser check failed", "Please open the sign-in link directly in this browser and try again.")
 		return
 	}
 
-	ident, err := s.google.ExchangeAndVerify(r.Context(), code)
+	ident, err := s.google.ExchangeAndVerify(r.Context(), code, s.nonce(sess.OAuthState))
 	if err != nil {
 		log.Printf("google callback verify failed: %v", err)
-		renderHTML(w, 400, "Google sign-in failed", "Could not verify your Google account. Make sure your account has a verified email address.")
+		s.renderHTML(w, 400, "Google sign-in failed", "Could not verify your Google account. Make sure your account has a verified email address.")
 		return
 	}
-	user, err := s.store.UpsertUser(r.Context(), ident.Sub, ident.Email)
-	if err != nil {
-		log.Printf("upsert user: %v", err)
-		renderHTML(w, 500, "Server error", "Could not save your account. Please try again.")
-		return
-	}
-	if user.DisabledAt != "" {
-		renderHTML(w, 403, "Account disabled", "This Google account is not allowed to use this service.")
+	if !s.accountAllowed(w, r, ident.Sub) {
 		return
 	}
 	updated, err := s.store.MarkAuthSessionGoogleVerified(r.Context(), sess.LoginID, ident.Sub, ident.Email)
 	if err != nil || !updated {
-		renderHTML(w, 400, "Link expired", "This sign-in session is no longer valid. Start geminipc again.")
+		s.renderHTML(w, 400, "Link expired", "This sign-in session is no longer valid. Start geminipc again.")
 		return
 	}
-	renderApprovePage(w, sess.LoginID, sess.CSRFToken, sess.UserCode, sess.MachineLabel, ident.Email)
+	s.renderApprovePage(w, sess.LoginID, sess.CSRFToken, sess.UserCode, sess.MachineLabel, ident.Email)
+}
+
+// accountAllowed shows why a Google account can't sign in, and returns false.
+func (s *Server) accountAllowed(w http.ResponseWriter, r *http.Request, sub string) bool {
+	err := s.prov.CheckAccount(r.Context(), sub)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, ErrUserDisabled):
+		s.renderHTML(w, 403, "Account disabled", "This Google account is not allowed to use this service.")
+	case errors.Is(err, ErrAccountDeleting):
+		s.renderHTML(w, 409, "Deletion in progress", "The data of this account is still being deleted. Try again in about 15 minutes.")
+	default:
+		log.Printf("check account: %v", err)
+		s.renderHTML(w, 500, "Server error", "Could not check your account. Please try again.")
+	}
+	return false
 }
 
 func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := r.ParseForm(); err != nil {
-		renderHTML(w, 400, "Invalid request", "Could not read form data.")
+		s.renderHTML(w, 400, "Invalid request", "Could not read form data.")
 		return
 	}
 	loginID := r.PostFormValue("login_id")
@@ -200,27 +216,41 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 
 	sess, err := s.store.GetAuthSession(r.Context(), loginID)
 	if err != nil || time.Now().UTC().After(sess.ExpiresAt) || sess.Status != "google_verified" {
-		renderHTML(w, 400, "Link expired", "This sign-in session has expired or was already completed.")
+		s.renderHTML(w, 400, "Link expired", "This sign-in session has expired or was already completed.")
 		return
 	}
 	cookieVal, ok := s.readSignedCookie(r)
 	if !ok || !hmac.Equal([]byte(cookieVal), []byte(sess.LoginID+"."+sess.OAuthState)) || !hmac.Equal([]byte(csrf), []byte(sess.CSRFToken)) {
-		renderHTML(w, 403, "Session mismatch", "Could not verify your browser session. Start geminipc again.")
+		s.renderHTML(w, 403, "Session mismatch", "Could not verify your browser session. Start geminipc again.")
 		return
 	}
 	s.clearCookie(w)
 
 	if decision != "approve" {
 		_, _ = s.store.DecideAuthSession(r.Context(), sess.LoginID, "denied")
-		renderHTML(w, 200, "Sign-in denied", "This computer was not connected. You can close this tab.")
+		s.renderHTML(w, 200, "Sign-in denied", "This computer was not connected. You can close this tab.")
+		return
+	}
+	// The account is saved only now, so cancelling leaves nothing behind. It has to exist before the session is approved,
+	// because geminipc may ask for its tunnel right after that.
+	if !s.accountAllowed(w, r, sess.GoogleSub) {
+		return
+	}
+	user, err := s.store.UpsertUser(r.Context(), sess.GoogleSub, sess.Email)
+	if err != nil {
+		log.Printf("upsert user: %v", err)
+		s.renderHTML(w, 500, "Server error", "Could not save your account. Start geminipc again in your terminal.")
+		return
+	}
+	if (user.DisabledAt != "" || user.DeletingAt != "") && !s.accountAllowed(w, r, sess.GoogleSub) {
 		return
 	}
 	ok, err = s.store.DecideAuthSession(r.Context(), sess.LoginID, "approved")
 	if err != nil || !ok {
-		renderHTML(w, 400, "Already handled", "This sign-in request was already processed or expired.")
+		s.renderHTML(w, 400, "Already handled", "This sign-in request was already processed or expired.")
 		return
 	}
-	renderPage(w, 200, pageData{Title: "Sign-in approved", State: "success", Email: sess.Email, Body: "Close this tab and return to your terminal to finish connecting."})
+	s.renderPage(w, 200, pageData{Title: "Sign-in approved", State: "success", Email: sess.Email, Body: "Close this tab and return to your terminal to finish connecting."})
 }
 
 func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +311,7 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		// Reopen session on transient upstream/concurrency failures so the CLI poll can retry seamlessly.
 		var pe PauseError
 		if errors.As(err, &pe) || errors.Is(err, ErrClaimLost) ||
-			(!errors.Is(err, ErrMachineLimitReached) && !errors.Is(err, ErrZoneCapacityReached) && !errors.Is(err, ErrUserDisabled)) {
+			(!errors.Is(err, ErrMachineLimitReached) && !errors.Is(err, ErrZoneCapacityReached) && !errors.Is(err, ErrUserDisabled) && !errors.Is(err, ErrAccountDeleting)) {
 			s.store.ReopenAuthSession(r.Context(), sess.LoginID)
 		}
 		s.writeProvisionError(w, err)
@@ -295,7 +325,7 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("provisioned login email=%s host=%s reused=%v", sess.Email, res.Hostname, res.Reused)
+	log.Printf("provisioned login host=%s reused=%v", res.Hostname, res.Reused)
 	writeJSON(w, 200, map[string]any{
 		"status":       "approved",
 		"email":        sess.Email,
@@ -344,7 +374,7 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTunnelUnlink(w http.ResponseWriter, r *http.Request) {
-	m, u, code, msg := s.authenticateMachine(r)
+	m, _, code, msg := s.authenticateMachine(r)
 	if code != 0 {
 		writeJSON(w, code, map[string]string{"error": msg})
 		return
@@ -356,12 +386,37 @@ func (s *Server) handleTunnelUnlink(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 503, map[string]string{"error": pe.Error()})
 			return
 		}
-		log.Printf("unlink failed host=%s email=%s: %v", m.Hostname, u.Email, err)
+		log.Printf("unlink failed host=%s: %v", m.Hostname, err)
 		writeJSON(w, 500, map[string]string{"error": "signed out locally, but cleanup on Cloudflare failed; it will be retried"})
 		return
 	}
-	log.Printf("unlinked email=%s host=%s", u.Email, m.Hostname)
+	log.Printf("unlinked host=%s", m.Hostname)
 	writeJSON(w, 200, map[string]string{"status": "unlinked", "hostname": m.Hostname})
+}
+
+// handleAccountDelete deletes the account that the machine is signed in to, with all of its machines.
+// Marking it already signs out this machine, so when Cloudflare fails the maintenance loop finishes the work, not the caller.
+func (s *Server) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
+	m, _, code, msg := s.authenticateMachine(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	if err := s.store.MarkUserDeleting(r.Context(), m.UserSub); err != nil {
+		log.Printf("mark account for deletion host=%s: %v", m.Hostname, err)
+		writeJSON(w, 500, map[string]string{"error": "could not delete the account; try again"})
+		return
+	}
+	// geminipc waits 20 seconds for the answer. Closing the connection must not stop the work.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 12*time.Second)
+	defer cancel()
+	if err := s.prov.FinishDeletion(ctx, m.UserSub); err != nil && !errors.Is(err, ErrNotFound) {
+		log.Printf("account deletion will be retried: %v", err)
+		writeJSON(w, 202, map[string]string{"status": "deleting"})
+		return
+	}
+	log.Print("deleted an account on request")
+	writeJSON(w, 200, map[string]string{"status": "deleted"})
 }
 
 func (s *Server) writeProvisionError(w http.ResponseWriter, err error) {
@@ -376,6 +431,8 @@ func (s *Server) writeProvisionError(w http.ResponseWriter, err error) {
 		writeJSON(w, 503, map[string]string{"error": "subdomain capacity is currently full; try again later"})
 	case errors.Is(err, ErrUserDisabled):
 		writeJSON(w, 403, map[string]string{"error": "this Google account is disabled"})
+	case errors.Is(err, ErrAccountDeleting):
+		writeJSON(w, 403, map[string]string{"error": "the data of this account is still being deleted; try again in about 15 minutes"})
 	case errors.Is(err, ErrClaimLost):
 		writeJSON(w, 409, map[string]string{"error": "concurrent update in progress; please retry"})
 	default:
@@ -390,6 +447,13 @@ func (s *Server) signCookieValue(val string) string {
 	mac := hmac.New(sha256.New, s.cookieSecret)
 	mac.Write([]byte("cookie:" + val))
 	return val + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// nonce ties Google's answer to one sign-in. It is derived from the session, so it needs no storage.
+func (s *Server) nonce(oauthState string) string {
+	mac := hmac.New(sha256.New, s.cookieSecret)
+	mac.Write([]byte("nonce:" + oauthState))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Server) setSignedCookie(w http.ResponseWriter, val string) {
@@ -519,24 +583,26 @@ var signInPage = template.Must(template.New("signin").Parse(signInHTML))
 type pageData struct {
 	Title, Body, State                     string
 	LoginID, CSRFToken, Code, Label, Email string
+	HasPolicy                              bool
 }
 
-func renderPage(w http.ResponseWriter, status int, data pageData) {
+func (s *Server) renderPage(w http.ResponseWriter, status int, data pageData) {
+	data.HasPolicy = s.site.hasPolicy()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", pageCSP)
+	w.Header().Set("Cache-Control", noTransform)
 	w.WriteHeader(status)
 	if err := signInPage.Execute(w, data); err != nil {
 		log.Printf("render sign-in: %v", err)
 	}
 }
 
-func renderHTML(w http.ResponseWriter, status int, title, body string) {
-	renderPage(w, status, pageData{Title: title, Body: body, State: "notice"})
+func (s *Server) renderHTML(w http.ResponseWriter, status int, title, body string) {
+	s.renderPage(w, status, pageData{Title: title, Body: body, State: "notice"})
 }
 
-func renderApprovePage(w http.ResponseWriter, loginID, csrfToken, userCode, label, email string) {
-	renderPage(w, 200, pageData{Title: "Confirm sign-in", State: "verify", LoginID: loginID, CSRFToken: csrfToken, Code: userCode, Label: label, Email: email})
+func (s *Server) renderApprovePage(w http.ResponseWriter, loginID, csrfToken, userCode, label, email string) {
+	s.renderPage(w, 200, pageData{Title: "Confirm sign-in", State: "verify", LoginID: loginID, CSRFToken: csrfToken, Code: userCode, Label: label, Email: email})
 }
 
 type rateLimiter struct {

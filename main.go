@@ -30,6 +30,8 @@ type appConfig struct {
 	MaxMachinesPerUser  int
 	MaxActiveDNSRecords int
 	IdleReapDays        int
+	OperatorName        string
+	ContactEmail        string
 }
 
 func loadConfig() (appConfig, error) {
@@ -47,7 +49,9 @@ func loadConfig() (appConfig, error) {
 		CookieSecret:        strings.TrimSpace(os.Getenv("COOKIE_SECRET")),
 		MaxMachinesPerUser:  envInt("MAX_MACHINES_PER_USER", 3),
 		MaxActiveDNSRecords: envInt("MAX_ACTIVE_DNS_RECORDS", 190),
-		IdleReapDays:        envInt("IDLE_REAP_DAYS", 30),
+		IdleReapDays:        envInt("IDLE_REAP_DAYS", defaultIdleReapDays),
+		OperatorName:        strings.TrimSpace(os.Getenv("OPERATOR_NAME")),
+		ContactEmail:        strings.TrimSpace(os.Getenv("CONTACT_EMAIL")),
 	}
 	var missing []string
 	for name, val := range map[string]string{
@@ -116,11 +120,15 @@ func runMain(args []string) error {
 	})
 	google := NewGoogleOIDC(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.APIBaseURL+"/auth/google/callback")
 	srv := NewServer(store, prov, google, cfg.APIBaseURL, cfg.CookieSecret)
+	srv.site = siteInfo{Operator: cfg.OperatorName, Contact: cfg.ContactEmail}
+	if !srv.site.hasPolicy() {
+		log.Print("warning: set OPERATOR_NAME and CONTACT_EMAIL to publish the privacy policy and terms")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Background maintenance: purge expired login sessions every 15m and reap idle tunnels every 6h.
+	// Background maintenance: purge expired login sessions and finish failed cleanups every 15m, and reap idle tunnels every 6h.
 	go func() {
 		sessionTick := time.NewTicker(15 * time.Minute)
 		reapTick := time.NewTicker(6 * time.Hour)
@@ -133,6 +141,9 @@ func runMain(args []string) error {
 			case <-sessionTick.C:
 				if n, err := store.DeleteExpiredAuthSessions(ctx, time.Now().UTC().Add(-1*time.Hour)); err == nil && n > 0 {
 					log.Printf("cleaned %d expired auth sessions", n)
+				}
+				if err := prov.CleanUp(ctx); err != nil {
+					log.Printf("cleanup will be retried: %v", err)
 				}
 			case <-reapTick.C:
 				if n, err := prov.ReapIdle(ctx); err != nil {
@@ -176,7 +187,7 @@ func runMain(args []string) error {
 
 func runAdmin(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: geminipc-relay admin <list|ban <email|hostname>|unban <email>|set-limit <email> <n>|reap>")
+		return errors.New("usage: geminipc-relay admin <list|ban <email|hostname>|unban <email|ban-id>|delete-user <email|hostname>|set-limit <email> <n>|reap>")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -223,7 +234,14 @@ func runAdmin(args []string) error {
 		return nil
 	case "unban":
 		if len(args) != 2 {
-			return errors.New("usage: geminipc-relay admin unban <email>")
+			return errors.New("usage: geminipc-relay admin unban <email|ban-id>")
+		}
+		if strings.HasPrefix(args[1], "ban-") {
+			if err := store.RemoveBan(ctx, args[1]); err != nil {
+				return err
+			}
+			fmt.Printf("Removed %s.\n", args[1])
+			return nil
 		}
 		u, err := store.GetUserByEmail(ctx, args[1])
 		if err != nil {
@@ -233,6 +251,25 @@ func runAdmin(args []string) error {
 			return err
 		}
 		fmt.Printf("Unbanned %s.\n", u.Email)
+		return nil
+	case "delete-user":
+		if len(args) != 2 {
+			return errors.New("usage: geminipc-relay admin delete-user <email|hostname>")
+		}
+		u, err := prov.FindUser(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		if err := store.MarkUserDeleting(ctx, u.GoogleSub); err != nil {
+			return err
+		}
+		if u.DisabledAt != "" {
+			fmt.Printf("This account stays banned as %s. To lift that later: admin unban %s\n", prov.BanID(u.GoogleSub), prov.BanID(u.GoogleSub))
+		}
+		if err := prov.FinishDeletion(ctx, u.GoogleSub); err != nil && !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("signed out %s, but its data is not deleted yet; the running relay retries every 15 minutes: %w", u.Email, err)
+		}
+		fmt.Printf("Deleted %s.\n", u.Email)
 		return nil
 	case "set-limit":
 		if len(args) != 3 {

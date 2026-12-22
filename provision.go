@@ -13,7 +13,10 @@ import (
 )
 
 const (
-	defaultOriginPort = 3006
+	defaultOriginPort   = 3006
+	defaultIdleReapDays = 3
+	// The privacy policy states this period.
+	inactiveMonths = 12
 	// Only permit geminipc's MCP, OAuth discovery/handshake, and signed file-link paths through the tunnel.
 	allowedIngressPathRegex = `^/(\.well-known/|oauth/|mcp/?$|link/)`
 )
@@ -40,7 +43,7 @@ func NewProvisioner(store *Store, cf CFClient, cfg ProvisionConfig) *Provisioner
 		cfg.MaxActiveDNSRecords = 190
 	}
 	if cfg.IdleReapDays <= 0 {
-		cfg.IdleReapDays = 30
+		cfg.IdleReapDays = defaultIdleReapDays
 	}
 	cfg.BaseDomain = strings.ToLower(strings.Trim(strings.TrimSpace(cfg.BaseDomain), "."))
 	return &Provisioner{store: store, cf: cf, cfg: cfg}
@@ -147,6 +150,7 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 	}
 	gen, err = p.store.RecordTunnel(ctx, userSub, machineID, tun.ID, gen)
 	if err != nil {
+		p.discardIfDeleted(ctx, err, m)
 		return ProvisionResult{}, err
 	}
 
@@ -162,6 +166,7 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 	}
 	gen, err = p.store.RecordDNS(ctx, userSub, machineID, dnsID, gen)
 	if err != nil {
+		p.discardIfDeleted(ctx, err, m)
 		return ProvisionResult{}, err
 	}
 
@@ -235,6 +240,20 @@ func (p *Provisioner) Unlink(ctx context.Context, userSub, machineID string, for
 	return p.teardownResources(ctx, m, forceDisconnect, false)
 }
 
+func (p *Provisioner) deleteTunnel(ctx context.Context, tunnelID string, forceDisconnect bool) error {
+	err := p.cf.DeleteTunnel(ctx, tunnelID)
+	if errors.Is(err, ErrTunnelInUse) && forceDisconnect {
+		if derr := p.cf.DisconnectTunnel(ctx, tunnelID); derr != nil {
+			return derr
+		}
+		err = p.cf.DeleteTunnel(ctx, tunnelID)
+	}
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
 func (p *Provisioner) teardownResources(ctx context.Context, m Machine, forceDisconnect, markReleased bool) error {
 	if m.DNSRecordID != "" {
 		if err := p.cf.DeleteDNSRecord(ctx, m.DNSRecordID); err != nil && !errors.Is(err, ErrNotFound) {
@@ -242,14 +261,7 @@ func (p *Provisioner) teardownResources(ctx context.Context, m Machine, forceDis
 		}
 	}
 	if m.TunnelID != "" {
-		err := p.cf.DeleteTunnel(ctx, m.TunnelID)
-		if errors.Is(err, ErrTunnelInUse) && forceDisconnect {
-			if derr := p.cf.DisconnectTunnel(ctx, m.TunnelID); derr != nil {
-				return derr
-			}
-			err = p.cf.DeleteTunnel(ctx, m.TunnelID)
-		}
-		if err != nil && !errors.Is(err, ErrNotFound) {
+		if err := p.deleteTunnel(ctx, m.TunnelID, forceDisconnect); err != nil {
 			return err
 		}
 	}
@@ -321,19 +333,143 @@ func (p *Provisioner) ReapIdle(ctx context.Context) (int, error) {
 	return reaped, nil
 }
 
+// BanID identifies a banned account after its data was deleted, without revealing which Google account it was.
+func (p *Provisioner) BanID(userSub string) string {
+	mac := hmac.New(sha256.New, []byte(p.cfg.ServerSalt))
+	mac.Write([]byte("ban:" + userSub))
+	return "ban-" + hex.EncodeToString(mac.Sum(nil))[:32]
+}
+
+// CheckAccount says whether a Google account may sign in. An unknown account may.
+func (p *Provisioner) CheckAccount(ctx context.Context, userSub string) error {
+	banned, err := p.store.IsBanned(ctx, p.BanID(userSub))
+	if err != nil {
+		return err
+	}
+	u, err := p.store.GetUser(ctx, userSub)
+	switch {
+	case banned || u.DisabledAt != "":
+		return ErrUserDisabled
+	case u.DeletingAt != "":
+		return ErrAccountDeleting
+	case errors.Is(err, ErrNotFound):
+		return nil
+	}
+	return err
+}
+
+// removeByName deletes what Cloudflare has under a machine's names. A setup that was cut off may not have saved the IDs.
+func (p *Provisioner) removeByName(ctx context.Context, m Machine) error {
+	records, err := p.cf.ListDNSRecords(ctx, m.Hostname)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if err := p.cf.DeleteDNSRecord(ctx, r.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	tun, err := p.cf.FindTunnelByName(ctx, m.TunnelName)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return p.deleteTunnel(ctx, tun.ID, true)
+}
+
+// discardIfDeleted removes what a setup just created if the account was deleted meanwhile, because no row points to it any more.
+func (p *Provisioner) discardIfDeleted(ctx context.Context, cause error, m Machine) {
+	if !errors.Is(cause, ErrClaimLost) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	u, err := p.store.GetUser(ctx, m.UserSub)
+	if !errors.Is(err, ErrNotFound) && (err != nil || u.DeletingAt == "") {
+		return
+	}
+	if err := p.removeByName(ctx, m); err != nil {
+		log.Printf("could not remove what was created for a deleted account, host=%s: %v", m.Hostname, err)
+	}
+}
+
+// FinishDeletion removes the tunnels and DNS records of an account marked with MarkUserDeleting, then its data.
+// It can be repeated until it succeeds.
+func (p *Provisioner) FinishDeletion(ctx context.Context, userSub string) error {
+	machines, err := p.store.ListMachinesByUser(ctx, userSub)
+	if err != nil {
+		return err
+	}
+	for _, m := range machines {
+		if err := p.Unlink(ctx, m.UserSub, m.MachineID, true); err != nil {
+			return err
+		}
+		if err := p.removeByName(ctx, m); err != nil {
+			return err
+		}
+	}
+	return p.store.EraseUser(ctx, userSub, p.BanID(userSub))
+}
+
+// CleanUp finishes deletions, setups and logouts that failed halfway, and forgets accounts that were not used for a year.
+func (p *Provisioner) CleanUp(ctx context.Context) error {
+	var pe PauseError
+	deleting, err := p.store.ListDeletingUsers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sub := range deleting {
+		if err := p.FinishDeletion(ctx, sub); errors.As(err, &pe) {
+			return err
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			log.Printf("cleanup: an account deletion is not finished yet: %v", err)
+		}
+	}
+	now := time.Now()
+	leftovers, err := p.store.ListLeftoverMachines(ctx, now.Add(-10*time.Minute), now.Add(-24*time.Hour))
+	if err != nil {
+		return err
+	}
+	for _, m := range leftovers {
+		m, err := p.store.ClaimLeftover(ctx, m)
+		if errors.Is(err, ErrClaimLost) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		revoked := m.Status == "revoked"
+		if err := p.teardownResources(ctx, m, revoked, !revoked); errors.As(err, &pe) {
+			return err
+		} else if err != nil {
+			log.Printf("cleanup: teardown %s: %v", m.Hostname, err)
+		}
+	}
+	n, err := p.store.DeleteInactive(ctx, now.AddDate(0, -inactiveMonths, 0))
+	if n > 0 {
+		log.Printf("cleanup: deleted %d inactive accounts", n)
+	}
+	return err
+}
+
+// FindUser finds an account by its email or by the hostname of one of its machines.
+func (p *Provisioner) FindUser(ctx context.Context, target string) (User, error) {
+	target = strings.TrimSpace(target)
+	if strings.Contains(target, "@") {
+		return p.store.GetUserByEmail(ctx, target)
+	}
+	m, err := p.store.GetMachineByHostname(ctx, strings.ToLower(target))
+	if err != nil {
+		return User{}, err
+	}
+	return p.store.GetUser(ctx, m.UserSub)
+}
+
 // BanTarget disables a user (by email or hostname) and immediately tears down all their tunnels and DNS records.
 func (p *Provisioner) BanTarget(ctx context.Context, target string) (string, int, error) {
-	var user User
-	var err error
-	if strings.Contains(target, "@") {
-		user, err = p.store.GetUserByEmail(ctx, target)
-	} else {
-		m, merr := p.store.GetMachineByHostname(ctx, strings.ToLower(strings.TrimSpace(target)))
-		if merr != nil {
-			return "", 0, merr
-		}
-		user, err = p.store.GetUser(ctx, m.UserSub)
-	}
+	user, err := p.FindUser(ctx, target)
 	if err != nil {
 		return "", 0, err
 	}

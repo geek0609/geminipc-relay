@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto"
+	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -25,8 +26,8 @@ type GoogleIdentity struct {
 }
 
 type GoogleAuth interface {
-	AuthURL(state string) string
-	ExchangeAndVerify(ctx context.Context, code string) (GoogleIdentity, error)
+	AuthURL(state, nonce string) string
+	ExchangeAndVerify(ctx context.Context, code, nonce string) (GoogleIdentity, error)
 }
 
 type GoogleOIDC struct {
@@ -55,19 +56,20 @@ func NewGoogleOIDC(clientID, clientSecret, redirectURI string) *GoogleOIDC {
 	}
 }
 
-func (g *GoogleOIDC) AuthURL(state string) string {
+func (g *GoogleOIDC) AuthURL(state, nonce string) string {
 	q := url.Values{
 		"client_id":     {g.clientID},
 		"redirect_uri":  {g.redirectURI},
 		"response_type": {"code"},
 		"scope":         {"openid email"},
 		"state":         {state},
+		"nonce":         {nonce},
 		"prompt":        {"select_account"},
 	}
 	return g.authEndpoint + "?" + q.Encode()
 }
 
-func (g *GoogleOIDC) ExchangeAndVerify(ctx context.Context, code string) (GoogleIdentity, error) {
+func (g *GoogleOIDC) ExchangeAndVerify(ctx context.Context, code, nonce string) (GoogleIdentity, error) {
 	form := url.Values{
 		"code":          {code},
 		"client_id":     {g.clientID},
@@ -99,10 +101,10 @@ func (g *GoogleOIDC) ExchangeAndVerify(ctx context.Context, code string) (Google
 	if err := json.Unmarshal(body, &tok); err != nil || tok.IDToken == "" {
 		return GoogleIdentity{}, errors.New("google response missing id_token")
 	}
-	return g.verifyIDToken(ctx, tok.IDToken)
+	return g.verifyIDToken(ctx, tok.IDToken, nonce)
 }
 
-func (g *GoogleOIDC) verifyIDToken(ctx context.Context, rawJWT string) (GoogleIdentity, error) {
+func (g *GoogleOIDC) verifyIDToken(ctx context.Context, rawJWT, nonce string) (GoogleIdentity, error) {
 	parts := strings.Split(rawJWT, ".")
 	if len(parts) != 3 {
 		return GoogleIdentity{}, errors.New("invalid id_token format")
@@ -143,6 +145,7 @@ func (g *GoogleOIDC) verifyIDToken(ctx context.Context, rawJWT string) (GoogleId
 		Email         string `json:"email"`
 		EmailVerified bool   `json:"email_verified"`
 		Exp           int64  `json:"exp"`
+		Nonce         string `json:"nonce"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return GoogleIdentity{}, errors.New("invalid id_token claims")
@@ -155,6 +158,9 @@ func (g *GoogleOIDC) verifyIDToken(ctx context.Context, rawJWT string) (GoogleId
 	}
 	if time.Now().Unix() > claims.Exp+60 {
 		return GoogleIdentity{}, errors.New("id_token expired")
+	}
+	if nonce == "" || !hmac.Equal([]byte(claims.Nonce), []byte(nonce)) {
+		return GoogleIdentity{}, errors.New("id_token belongs to another sign-in")
 	}
 	if claims.Sub == "" || claims.Email == "" {
 		return GoogleIdentity{}, errors.New("id_token missing subject or email")

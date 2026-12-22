@@ -16,6 +16,9 @@ var (
 	ErrZoneCapacityReached = errors.New("subdomain capacity reached")
 	ErrUserDisabled        = errors.New("account disabled")
 	ErrClaimLost           = errors.New("allocation modified concurrently")
+	ErrAccountDeleting     = errors.New("account is being deleted")
+	ErrCleanupPending      = errors.New("some tunnels or DNS records still have to be removed")
+	ErrSeveralAccounts     = errors.New("several accounts have this email; use a hostname instead")
 )
 
 type User struct {
@@ -23,6 +26,7 @@ type User struct {
 	Email       string
 	MaxMachines sql.NullInt64
 	DisabledAt  string
+	DeletingAt  string
 	CreatedAt   string
 	UpdatedAt   string
 }
@@ -65,7 +69,7 @@ type Store struct {
 }
 
 func OpenStore(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(ON)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -136,8 +140,21 @@ CREATE TABLE IF NOT EXISTS machines (
 	PRIMARY KEY (user_sub, machine_id)
 );
 CREATE INDEX IF NOT EXISTS idx_machines_status_connected ON machines(status, last_connected_at);
+
+CREATE TABLE IF NOT EXISTS banned_accounts (
+	id TEXT PRIMARY KEY,
+	created_at TEXT NOT NULL
+);
 `
-	_, err := s.db.Exec(schema)
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// CREATE TABLE IF NOT EXISTS does not add columns to a table that is already there.
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'deleting_at'`).Scan(&n); err != nil || n > 0 {
+		return err
+	}
+	_, err := s.db.Exec(`ALTER TABLE users ADD COLUMN deleting_at TEXT NOT NULL DEFAULT ''`)
 	return err
 }
 
@@ -159,9 +176,9 @@ ON CONFLICT(google_sub) DO UPDATE SET email = excluded.email, updated_at = exclu
 func (s *Store) GetUser(ctx context.Context, sub string) (User, error) {
 	var u User
 	err := s.db.QueryRowContext(ctx, `
-SELECT google_sub, email, max_machines, disabled_at, created_at, updated_at
+SELECT google_sub, email, max_machines, disabled_at, deleting_at, created_at, updated_at
 FROM users WHERE google_sub = ?
-`, sub).Scan(&u.GoogleSub, &u.Email, &u.MaxMachines, &u.DisabledAt, &u.CreatedAt, &u.UpdatedAt)
+`, sub).Scan(&u.GoogleSub, &u.Email, &u.MaxMachines, &u.DisabledAt, &u.DeletingAt, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -169,16 +186,18 @@ FROM users WHERE google_sub = ?
 }
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	var u User
-	err := s.db.QueryRowContext(ctx, `
-SELECT google_sub, email, max_machines, disabled_at, created_at, updated_at
-FROM users WHERE lower(email) = lower(?)
-LIMIT 1
-`, email).Scan(&u.GoogleSub, &u.Email, &u.MaxMachines, &u.DisabledAt, &u.CreatedAt, &u.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, ErrNotFound
+	// An email can move to another Google account, so it may match more than one.
+	subs, err := s.queryStrings(ctx, `SELECT google_sub FROM users WHERE lower(email) = lower(?) LIMIT 2`, email)
+	if err != nil {
+		return User{}, err
 	}
-	return u, err
+	switch len(subs) {
+	case 0:
+		return User{}, ErrNotFound
+	case 1:
+		return s.GetUser(ctx, subs[0])
+	}
+	return User{}, ErrSeveralAccounts
 }
 
 func (s *Store) SetUserDisabled(ctx context.Context, sub string, disabled bool) error {
@@ -364,6 +383,9 @@ func (s *Store) LookupMachineByTokenHash(ctx context.Context, tokenHash string) 
 	if u.DisabledAt != "" {
 		return Machine{}, u, ErrUserDisabled
 	}
+	if u.DeletingAt != "" {
+		return Machine{}, User{}, ErrNotFound
+	}
 	return m, u, nil
 }
 
@@ -376,9 +398,9 @@ func (s *Store) ReserveMachine(ctx context.Context, userSub, machineID, machineL
 	defer tx.Rollback()
 
 	var maxMachines sql.NullInt64
-	var disabledAt string
-	err = tx.QueryRowContext(ctx, `SELECT max_machines, disabled_at FROM users WHERE google_sub = ?`, userSub).
-		Scan(&maxMachines, &disabledAt)
+	var disabledAt, deletingAt string
+	err = tx.QueryRowContext(ctx, `SELECT max_machines, disabled_at, deleting_at FROM users WHERE google_sub = ?`, userSub).
+		Scan(&maxMachines, &disabledAt, &deletingAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Machine{}, ErrNotFound
 	}
@@ -387,6 +409,9 @@ func (s *Store) ReserveMachine(ctx context.Context, userSub, machineID, machineL
 	}
 	if disabledAt != "" {
 		return Machine{}, ErrUserDisabled
+	}
+	if deletingAt != "" {
+		return Machine{}, ErrAccountDeleting
 	}
 
 	userCap := defaultUserCap
@@ -418,11 +443,11 @@ WHERE user_sub = ? AND machine_id != ? AND status IN ('active', 'provisioning')
 		return Machine{}, fmt.Errorf("%w (max %d machines per Google account)", ErrMachineLimitReached, userCap)
 	}
 
-	// Count global active DNS records excluding this machine if it already holds one.
+	// Count every DNS record we hold, including those a failed cleanup left behind, unless this machine already has one.
 	if !exists || existingDNS == "" {
 		var globalDNS int
 		if err := tx.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM machines WHERE dns_record_id != '' AND status IN ('active', 'provisioning')
+SELECT COUNT(*) FROM machines WHERE dns_record_id != ''
 `).Scan(&globalDNS); err != nil {
 			return Machine{}, err
 		}
@@ -433,12 +458,13 @@ SELECT COUNT(*) FROM machines WHERE dns_record_id != '' AND status IN ('active',
 
 	now := nowISO()
 	if !exists {
+		// Starting at the current time instead of 1 keeps a request for a deleted row from matching its replacement.
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO machines (
 	user_sub, machine_id, machine_label, hostname, tunnel_name,
 	origin_port, generation, status, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, 1, 'provisioning', ?, ?)
-`, userSub, machineID, machineLabel, hostname, tunnelName, originPort, now, now)
+) VALUES (?, ?, ?, ?, ?, ?, ?, 'provisioning', ?, ?)
+`, userSub, machineID, machineLabel, hostname, tunnelName, originPort, time.Now().UnixNano(), now, now)
 		if err != nil {
 			return Machine{}, err
 		}
@@ -686,4 +712,172 @@ ORDER BY u.email ASC, m.created_at ASC
 		list = append(list, o)
 	}
 	return list, rows.Err()
+}
+
+// --- Deletion and retention ---
+
+func (s *Store) queryStrings(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		list = append(list, v)
+	}
+	return list, rows.Err()
+}
+
+func (s *Store) IsBanned(ctx context.Context, banID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM banned_accounts WHERE id = ?`, banID).Scan(&n)
+	return n > 0, err
+}
+
+func (s *Store) RemoveBan(ctx context.Context, banID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM banned_accounts WHERE id = ?`, banID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MarkUserDeleting signs out every machine of the account and stops new sign-ins until its data is gone.
+func (s *Store) MarkUserDeleting(ctx context.Context, sub string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := nowISO()
+	res, err := tx.ExecContext(ctx, `UPDATE users SET deleting_at = ?, updated_at = ? WHERE google_sub = ?`, now, now, sub)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE machines SET token_hash = NULL WHERE user_sub = ?`, sub); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE google_sub = ?`, sub); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListDeletingUsers(ctx context.Context) ([]string, error) {
+	return s.queryStrings(ctx, `SELECT google_sub FROM users WHERE deleting_at != '' ORDER BY deleting_at`)
+}
+
+// EraseUser deletes every row about an account marked for deletion, once none of its machines holds a tunnel or DNS record.
+// A banned account leaves only banID behind.
+func (s *Store) EraseUser(ctx context.Context, sub, banID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var disabledAt string
+	err = tx.QueryRowContext(ctx, `SELECT disabled_at FROM users WHERE google_sub = ? AND deleting_at != ''`, sub).Scan(&disabledAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var left int
+	if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM machines
+WHERE user_sub = ? AND (status != 'revoked' OR tunnel_id != '' OR dns_record_id != '')
+`, sub).Scan(&left); err != nil {
+		return err
+	}
+	if left > 0 {
+		return ErrCleanupPending
+	}
+	if disabledAt != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO banned_accounts (id, created_at) VALUES (?, ?)`, banID, nowISO()); err != nil {
+			return err
+		}
+	}
+	for _, query := range []string{
+		`DELETE FROM auth_sessions WHERE google_sub = ?`,
+		`DELETE FROM machines WHERE user_sub = ?`,
+		`DELETE FROM users WHERE google_sub = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, sub); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListLeftoverMachines finds machines whose cleanup or setup failed before the given times.
+func (s *Store) ListLeftoverMachines(ctx context.Context, revokedBefore, setupBefore time.Time) ([]Machine, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT `+machineColumns+` FROM machines
+WHERE (status = 'revoked' AND (tunnel_id != '' OR dns_record_id != '') AND updated_at < ?)
+   OR (status = 'provisioning' AND updated_at < ?)
+ORDER BY updated_at ASC
+`, revokedBefore.UTC().Format(time.RFC3339Nano), setupBefore.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Machine
+	for rows.Next() {
+		m, err := scanMachine(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
+// ClaimLeftover takes over a machine from ListLeftoverMachines, unless it changed since.
+func (s *Store) ClaimLeftover(ctx context.Context, m Machine) (Machine, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE machines SET generation = generation + 1, updated_at = ?
+WHERE user_sub = ? AND machine_id = ? AND generation = ? AND status = ?
+`, nowISO(), m.UserSub, m.MachineID, m.Generation, m.Status)
+	if err != nil {
+		return Machine{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Machine{}, ErrClaimLost
+	}
+	m.Generation++
+	return m, nil
+}
+
+// DeleteInactive forgets machines that were disconnected before cutoff, then accounts without machines.
+// Bans and custom limits stay, because they are decisions about the account.
+func (s *Store) DeleteInactive(ctx context.Context, cutoff time.Time) (int64, error) {
+	before := cutoff.UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `
+DELETE FROM machines
+WHERE status IN ('released', 'revoked') AND tunnel_id = '' AND dns_record_id = '' AND updated_at < ?
+`, before); err != nil {
+		return 0, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM users
+WHERE updated_at < ? AND disabled_at = '' AND deleting_at = '' AND max_machines IS NULL
+  AND NOT EXISTS (SELECT 1 FROM machines WHERE user_sub = google_sub)
+`, before)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

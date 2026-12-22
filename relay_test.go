@@ -205,15 +205,18 @@ func (f *fakeCF) DeleteDNSRecord(_ context.Context, id string) error {
 }
 
 type fakeGoogle struct {
-	ident GoogleIdentity
-	err   error
+	ident     GoogleIdentity
+	err       error
+	sent, got string // nonces
 }
 
-func (g *fakeGoogle) AuthURL(state string) string {
+func (g *fakeGoogle) AuthURL(state, nonce string) string {
+	g.sent = nonce
 	return "https://google.test/auth?state=" + url.QueryEscape(state)
 }
 
-func (g *fakeGoogle) ExchangeAndVerify(_ context.Context, _ string) (GoogleIdentity, error) {
+func (g *fakeGoogle) ExchangeAndVerify(_ context.Context, _, nonce string) (GoogleIdentity, error) {
+	g.got = nonce
 	return g.ident, g.err
 }
 
@@ -240,7 +243,7 @@ func newTestEnv(t *testing.T, maxUser, maxDNS int) *testEnv {
 		ServerSalt:          "test-salt-1234",
 		MaxMachinesPerUser:  maxUser,
 		MaxActiveDNSRecords: maxDNS,
-		IdleReapDays:        30,
+		IdleReapDays:        defaultIdleReapDays,
 	})
 	google := &fakeGoogle{ident: GoogleIdentity{Sub: "sub-alice", Email: "alice@example.com"}}
 	srv := NewServer(store, prov, google, "http://127.0.0.1", "test-cookie-secret")
@@ -478,8 +481,19 @@ func TestIdleReaperAndSelfHealingConnect(t *testing.T) {
 	host := body["hostname"].(string)
 	relayToken := body["relay_token"].(string)
 
-	// Age both DB last_connected_at and Cloudflare tunnel conns_inactive_at past 30 days.
-	old := time.Now().UTC().AddDate(0, 0, -45).Format(time.RFC3339Nano)
+	// Started four days ago but still connected: keep it.
+	old := time.Now().UTC().AddDate(0, 0, -4).Format(time.RFC3339Nano)
+	if _, err := env.store.db.Exec(`UPDATE machines SET last_connected_at = ?`, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, tun := range env.cf.tunnels {
+		tun.Status = "healthy"
+	}
+	if n, err := env.prov.ReapIdle(context.Background()); n != 0 || err != nil {
+		t.Fatalf("reaped a connected computer: (%d, %v)", n, err)
+	}
+
+	// Disconnected for longer than the limit: free it.
 	_, err := env.store.db.Exec(`UPDATE machines SET last_connected_at = ?`, old)
 	if err != nil {
 		t.Fatal(err)
@@ -598,9 +612,24 @@ func TestGoogleOIDCSignatureVerification(t *testing.T) {
 		"sub":            "10987654321",
 		"email":          "User@Example.com",
 		"email_verified": true,
+		"nonce":          "nonce-1",
 		"exp":            time.Now().Add(time.Hour).Unix(),
 	})
-	ident, err := g.verifyIDToken(context.Background(), good)
+	for _, nonce := range []string{"", "other"} {
+		if _, err := g.verifyIDToken(context.Background(), good, nonce); err == nil {
+			t.Fatalf("nonce %q was accepted", nonce)
+		}
+	}
+	noNonce := signJWT(map[string]any{
+		"iss": "https://accounts.google.com", "aud": "client-123", "sub": "1", "email": "user@example.com",
+		"email_verified": true, "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	for _, nonce := range []string{"", "nonce-1"} {
+		if _, err := g.verifyIDToken(context.Background(), noNonce, nonce); err == nil {
+			t.Fatalf("a token without a nonce was accepted for %q", nonce)
+		}
+	}
+	ident, err := g.verifyIDToken(context.Background(), good, "nonce-1")
 	if err != nil || ident.Sub != "10987654321" || ident.Email != "user@example.com" {
 		t.Fatalf("verify good token: (%+v, %v)", ident, err)
 	}
@@ -611,9 +640,10 @@ func TestGoogleOIDCSignatureVerification(t *testing.T) {
 		"sub":            "10987654321",
 		"email":          "user@example.com",
 		"email_verified": false,
+		"nonce":          "nonce-1",
 		"exp":            time.Now().Add(time.Hour).Unix(),
 	})
-	if _, err := g.verifyIDToken(context.Background(), unverified); err == nil {
+	if _, err := g.verifyIDToken(context.Background(), unverified, "nonce-1"); err == nil {
 		t.Fatal("expected unverified email to be rejected")
 	}
 
@@ -641,7 +671,7 @@ func TestGoogleOIDCSignatureVerification(t *testing.T) {
 
 func TestApprovalMarkup(t *testing.T) {
 	w := httptest.NewRecorder()
-	renderApprovePage(w, "login", "csrf", "ABCD-2345", "<script>alert(1)</script>", "user@example.com")
+	(&Server{}).renderApprovePage(w, "login", "csrf", "ABCD-2345", "<script>alert(1)</script>", "user@example.com")
 	html := w.Body.String()
 	for _, part := range []string{"ABCD-2345", "user@example.com", "&lt;script&gt;", `name="login_id" value="login"`, `name="csrf_token" value="csrf"`, `value="approve"`, `value="deny"`} {
 		if !strings.Contains(html, part) {

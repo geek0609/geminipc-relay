@@ -1,0 +1,135 @@
+{{define "top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}}</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; padding:32px 20px 56px; color:#d5dfea; background:#090e16; font:16px/1.65 system-ui,sans-serif; overflow-wrap:break-word }
+main, nav, footer { max-width:680px; margin:0 auto }
+nav { display:flex; align-items:center; gap:10px; margin-bottom:40px; font-size:21px; font-weight:650; letter-spacing:-.7px }
+nav a { display:flex; align-items:center; gap:10px; color:#f2f7ff; text-decoration:none }
+svg { fill:none; stroke:#70e7d7; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+h1 { font-size:clamp(28px,6vw,38px); line-height:1.2; letter-spacing:-1px; color:#f2f7ff; margin:0 0 16px; text-wrap:balance }
+h2 { font-size:20px; line-height:1.3; color:#f2f7ff; margin:36px 0 8px }
+p, ul { margin:0 0 14px }
+ul { padding-left:22px }
+li { margin-bottom:6px }
+a { color:#70e7d7 }
+a:focus-visible { outline:3px solid white; outline-offset:4px }
+strong { color:#f2f7ff }
+.warning { border:1px solid #6b5230; border-radius:14px; padding:14px 18px; background:#1d1810 }
+footer { margin-top:48px; padding-top:20px; border-top:1px solid #2a3746; font-size:14px; color:#a6b5c8 }
+</style>
+</head>
+<body>
+<nav><a href="/">
+  <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="4" width="28" height="24" rx="6"/><path d="m9 12 4 4-4 4m8 0h6"/></svg>
+  geminipc</a></nav>
+<main>{{end}}
+
+{{define "bottom"}}</main>
+<footer>
+  {{if .HasPolicy}}<p><a href="/privacy">Privacy policy</a> · <a href="/terms">Terms</a> · <a href="mailto:{{.Contact}}">{{.Contact}}</a></p>{{end}}
+  <p>geminipc is not affiliated with Google or Cloudflare.</p>
+</footer>
+</body>
+</html>{{end}}
+
+{{define "home"}}{{template "top" "geminipc"}}
+<h1>Let Gemini use your computer</h1>
+<p>geminipc is a free, open-source program for Windows, macOS and Linux. While its window is open, Gemini can run commands and work with the files on your computer. Close the window to stop it.</p>
+<p class="warning"><strong>This gives Gemini a lot of access.</strong> It can run any command and read, change or delete any file that you can. Read the <a href="https://github.com/geek0609/geminipc#safety">safety notes</a> before you install it.</p>
+<p><a href="https://github.com/geek0609/geminipc#install">Install geminipc</a> · <a href="https://github.com/geek0609/geminipc">Source code</a></p>
+<h2>What this site does</h2>
+<p>This is the sign-in service for geminipc. It gives each of your computers its own web address and a private tunnel, so that Gemini can reach it.</p>
+<p>Commands and files don't pass through this service. They go between Gemini, Cloudflare and your computer.</p>
+<h2>Why you sign in with Google</h2>
+<p>We ask Google for your account ID and email address only. We use them to recognize you, to keep each account to its limit of computers ({{.MaxMachines}} by default), and to stop abuse. We can't see your Gmail, your Drive or your Gemini chats.{{if .HasPolicy}} The <a href="/privacy">privacy policy</a> has the details.{{end}}</p>
+{{if .HasPolicy}}<h2>Report abuse</h2>
+<p>If someone is using an address on this domain to share harmful files or trick people, write to <a href="mailto:{{.Contact}}">{{.Contact}}</a> and include the full link.</p>{{end}}
+{{template "bottom" .}}{{end}}
+
+{{define "privacy"}}{{template "top" "Privacy policy · geminipc"}}
+<h1>Privacy policy</h1>
+<p>Last updated December 23, 2026</p>
+<p>The geminipc sign-in service is run by {{.Operator}}. This policy covers the service on this site and what it does with your Google account data. For questions or requests, write to <a href="mailto:{{.Contact}}">{{.Contact}}</a>.</p>
+
+<h2>What we get from Google</h2>
+<p>When you sign in, we ask Google for the <strong>openid</strong> and <strong>email</strong> permissions. They give us your Google account ID and your verified email address. We use Google's sign-in tokens once, to read these two things, and don't store them. We have no access to your Gmail, Drive, contacts or Gemini chats.</p>
+
+<h2>What we store</h2>
+<ul>
+  <li>Your Google account ID and email address</li>
+  <li>For each computer: its name, a random ID made by geminipc, its web address, the IDs of its tunnel and DNS record, the local port, its status, and a hash of the key it signs in with</li>
+  <li>When your account and computers were added, changed and last connected</li>
+  <li>Any limit or ban on your account</li>
+</ul>
+<p>We save your account when you choose Approve. During a sign-in, we also keep a temporary record that includes your email address. It is deleted within two hours, even if you cancel.</p>
+<p>The sign-in page sets one cookie, which protects the sign-in and expires after 10 minutes. We use no analytics or advertising cookies.</p>
+<p>We use your IP address to limit repeated requests. We hold it in memory and don't save it. Our logs contain the web addresses of computers and error details, not email addresses.</p>
+
+<h2>What doesn't reach us</h2>
+<p>Commands, file contents and download links go between Gemini, Cloudflare and your computer. They don't pass through this service. We never receive the client secret that Gemini uses to connect.</p>
+<p>What Gemini reads from your computer goes to Google and is covered by the <a href="https://support.google.com/gemini/answer/13594961">Gemini Apps privacy notice</a>.</p>
+
+<h2>How we use your data</h2>
+<p>We use it to sign you in, run your computers' addresses and tunnels, apply limits, prevent abuse and answer you when you write to us. We don't sell it, use it for advertising, or use it to train AI.</p>
+<p>Our use of information received from Google APIs follows the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use requirements.</p>
+
+<h2>Who else handles it</h2>
+<ul>
+  <li><strong>Cloudflare</strong> runs the tunnels and DNS records and carries the traffic to this site and to your computer. It handles IP addresses and the web addresses of your computers. We don't send it your email address or Google account ID as part of setting up your tunnel.</li>
+  <li><strong>Our hosting provider</strong> runs the server that stores the data above.</li>
+</ul>
+<p>We share data with others only if the law requires it.</p>
+
+<h2>How long we keep it</h2>
+<ul>
+  <li>The tunnel and DNS record of a computer are removed after about {{.IdleDays}} days without a connection. The computer gets the same address when it returns.</li>
+  <li>Computers that haven't connected for {{.InactiveMonths}} months are deleted, and so are accounts with no computers left that haven't been used for that long. We keep accounts with a ban or a custom limit until you ask us to delete them.</li>
+  <li>Deleted data can remain in backups until those backups are replaced.</li>
+</ul>
+
+<h2>Delete your data</h2>
+<p>Run <strong>geminipc delete-account</strong> on a computer that is signed in, or write to <a href="mailto:{{.Contact}}">{{.Contact}}</a> from the email address of the account. This deletes your account and disconnects all of its computers. If your version of geminipc doesn't know the command, run geminipc update first.</p>
+<p>If the account was banned for abuse, we keep one coded ID so that the ban still applies. It is made from your Google account ID with a secret key and contains no email address.</p>
+<p>geminipc logout removes the connection of one computer but keeps your account. You can also remove geminipc's access in your <a href="https://myaccount.google.com/connections">Google Account</a>. That doesn't delete what we stored.</p>
+
+<h2>Security</h2>
+<p>Connections to this site are encrypted. Only the operator can access the database. No service can promise perfect security.</p>
+
+<h2>Changes</h2>
+<p>If we change this policy, we update this page and its date. If we want to use your Google data in a new way, we will ask you first.</p>
+{{template "bottom" .}}{{end}}
+
+{{define "terms"}}{{template "top" "Terms · geminipc"}}
+<h1>Terms</h1>
+<p>Last updated December 23, 2026</p>
+<p>These terms cover the geminipc sign-in service, run by {{.Operator}}. By signing in, you agree to them. The program itself is covered by its <a href="https://github.com/geek0609/geminipc/blob/main/LICENSE">MIT license</a>.</p>
+
+<h2>What you're responsible for</h2>
+<ul>
+  <li>geminipc lets Gemini run commands and change files on your computer. You decide when it runs and what you approve. Keep backups of anything that matters.</li>
+  <li>Connect only computers that you own or have permission to use.</li>
+  <li>Keep your client secret and the links geminipc creates private. Anyone who has them may reach your computer or your files.</li>
+</ul>
+
+<h2>What isn't allowed</h2>
+<ul>
+  <li>Sharing malware, phishing pages or illegal content through an address on this domain</li>
+  <li>Using someone's computer or data without permission</li>
+  <li>Attacking or overloading this service, or getting around its limits</li>
+</ul>
+<p>We may disconnect computers or ban accounts that break these rules.</p>
+
+<h2>Report abuse</h2>
+<p>Write to <a href="mailto:{{.Contact}}">{{.Contact}}</a> and include the full link.</p>
+
+<h2>No guarantees</h2>
+<p>The service is free and provided as it is, without warranties. It can change, be unavailable or end at any time. As far as the law allows, {{.Operator}} isn't liable for losses that come from using it, including lost data or anything Gemini does on your computer.</p>
+
+<h2>Leaving</h2>
+<p>You can stop at any time. The <a href="/privacy">privacy policy</a> explains how to delete your account.</p>
+{{template "bottom" .}}{{end}}
