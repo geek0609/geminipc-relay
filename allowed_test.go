@@ -251,3 +251,45 @@ func TestUnverifiedAllowedEmail(t *testing.T) {
 		t.Errorf("verified address: %d", resp.StatusCode)
 	}
 }
+
+// Only the browser that opened the link may end a sign-in, and nothing changes one that was already approved.
+func TestRefusalEndsNothingElse(t *testing.T) {
+	env := newTestEnv(t, 3, 190)
+	browser, id, _, _ := openSignIn(t, env)
+	sess, err := env.store.GetAuthSession(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := func() string {
+		t.Helper()
+		sess, err := env.store.GetAuthSession(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess.Status + " " + sess.Email
+	}
+	callback := func(browser *http.Client) int {
+		t.Helper()
+		resp, err := browser.Get(env.ts.URL + "/auth/google/callback?code=c&state=" + sess.OAuthState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	allow(t, env, "bob@example.com")
+	stranger, _, _, _ := openSignIn(t, env) // has a cookie, but for another sign-in
+	for name, browser := range map[string]*http.Client{"no cookie": http.DefaultClient, "another sign-in's cookie": stranger} {
+		if code := callback(browser); code != 400 || status() != "google_verified alice@example.com" {
+			t.Errorf("%s: %d, %s", name, code, status())
+		}
+	}
+	for _, decided := range []string{"approved", "consumed"} {
+		if _, err := env.store.db.Exec(`UPDATE auth_sessions SET status = ? WHERE login_id = ?`, decided, id); err != nil {
+			t.Fatal(err)
+		}
+		if code := callback(browser); code != 403 || status() != decided+" alice@example.com" {
+			t.Errorf("%s: %d, %s", decided, code, status())
+		}
+	}
+}
