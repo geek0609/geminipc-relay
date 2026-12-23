@@ -112,8 +112,8 @@ func TestPublicPages(t *testing.T) {
 	}
 	env.srv.site = siteInfo{Operator: "Sam <Example>", Contact: "help@example.org"}
 	for path, want := range map[string][]string{
-		"/":        {`href="/privacy"`, "3 by default", "not affiliated"},
-		"/privacy": {"Sam &lt;Example&gt;", `href="mailto:help@example.org"`, "about 3 days", "12 months", "geminipc delete-account"},
+		"/":        {`href="/privacy"`, "3 by default", "not affiliated", "it doesn't contact this service to connect that way."},
+		"/privacy": {"Sam &lt;Example&gt;", `href="mailto:help@example.org"`, "about 3 days", "12 months", "geminipc delete-account", "it doesn't contact this service to connect that way, but data from an earlier Google sign-in stays here until it is deleted as described below."},
 		"/terms":   {"Sam &lt;Example&gt;", "Report abuse"},
 	} {
 		resp, body := get(path)

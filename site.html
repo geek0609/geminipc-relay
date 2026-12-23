@@ -45,6 +45,7 @@ footer { margin-top:48px; padding-top:20px; border-top:1px solid #2a3746; font-s
 <h2>What this site does</h2>
 <p>This is the sign-in service for geminipc. It gives each of your computers its own web address and a private tunnel, so that Gemini can reach it.</p>
 <p>Commands and files don't pass through this service. They go between Gemini, Cloudflare and your computer.</p>
+<p>If your version of geminipc lets you use your own domain or a temporary address, it doesn't contact this service to connect that way.</p>
 <h2>Why you sign in with Google</h2>
 <p>We ask Google for your account ID and email address only. We use them to recognize you, to keep each account to its limit of computers ({{.MaxMachines}} by default), and to stop abuse. We can't see your Gmail, your Drive or your Gemini chats.{{if .HasPolicy}} The <a href="/privacy">privacy policy</a> has the details.{{end}}</p>
 {{if .HasPolicy}}<h2>Report abuse</h2>
@@ -72,6 +73,7 @@ footer { margin-top:48px; padding-top:20px; border-top:1px solid #2a3746; font-s
 
 <h2>What doesn't reach us</h2>
 <p>Commands, file contents and download links go between Gemini, Cloudflare and your computer. They don't pass through this service. We never receive the client secret that Gemini uses to connect.</p>
+<p>If your version of geminipc lets you use your own domain or a temporary address, it doesn't contact this service to connect that way, but data from an earlier Google sign-in stays here until it is deleted as described below.</p>
 <p>What Gemini reads from your computer goes to Google and is covered by the <a href="https://support.google.com/gemini/answer/13594961">Gemini Apps privacy notice</a>.</p>
 
 <h2>How we use your data</h2>
