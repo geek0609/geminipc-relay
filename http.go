@@ -39,6 +39,8 @@ type Server struct {
 	cookieSecret []byte
 	secureCookie bool
 	site         siteInfo
+	// allowedEmails limits who can sign in. nil allows everyone.
+	allowedEmails map[string]bool
 
 	startLimit *rateLimiter
 	pollLimit  *rateLimiter
@@ -176,6 +178,10 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		s.renderHTML(w, 400, "Google sign-in failed", "Could not verify your Google account. Make sure your account has a verified email address.")
 		return
 	}
+	if !s.emailAllowed(ident.Email) {
+		s.renderNotAllowed(w)
+		return
+	}
 	if !s.accountAllowed(w, r, ident.Sub) {
 		return
 	}
@@ -185,6 +191,14 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.renderApprovePage(w, sess.LoginID, sess.CSRFToken, sess.UserCode, sess.MachineLabel, ident.Email)
+}
+
+func (s *Server) emailAllowed(email string) bool {
+	return s.allowedEmails == nil || s.allowedEmails[normalizeEmail(email)]
+}
+
+func (s *Server) renderNotAllowed(w http.ResponseWriter) {
+	s.renderHTML(w, 403, "Account not allowed", "This service only accepts certain Google accounts, and this isn't one of them. To use another account, open the sign-in link from your terminal again. To get access, ask the person who runs this service.")
 }
 
 // accountAllowed shows why a Google account can't sign in, and returns false.
@@ -229,6 +243,14 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 	if decision != "approve" {
 		_, _ = s.store.DecideAuthSession(r.Context(), sess.LoginID, "denied")
 		s.renderHTML(w, 200, "Sign-in denied", "This computer was not connected. You can close this tab.")
+		return
+	}
+	// The list may have changed since the callback, which saved the address in the session.
+	if !s.emailAllowed(sess.Email) {
+		if err := s.store.ResetAuthSession(r.Context(), sess.LoginID); err != nil {
+			log.Printf("reset refused sign-in: %v", err)
+		}
+		s.renderNotAllowed(w)
 		return
 	}
 	// The account is saved only now, so cancelling leaves nothing behind. It has to exist before the session is approved,

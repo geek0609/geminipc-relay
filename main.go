@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,6 +33,7 @@ type appConfig struct {
 	IdleReapDays        int
 	OperatorName        string
 	ContactEmail        string
+	AllowedEmails       map[string]bool // nil allows everyone
 }
 
 func loadConfig() (appConfig, error) {
@@ -72,8 +74,38 @@ func loadConfig() (appConfig, error) {
 	if len(missing) > 0 {
 		return cfg, fmt.Errorf("missing required env vars: %s", strings.Join(missing, ", "))
 	}
-	return cfg, nil
+	var err error
+	cfg.AllowedEmails, err = parseAllowedEmails(os.Getenv("ALLOWED_EMAILS"))
+	return cfg, err
 }
+
+// ASCII only, and no quotes or wildcards, so that a mistake stops the relay instead of never matching anyone.
+var validEmail = regexp.MustCompile(`^[a-zA-Z0-9.!#$%&'+/=?^_{|}~-]+@([a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+$`)
+
+// parseAllowedEmails returns nil, which allows everyone, only for an empty setting.
+func parseAllowedEmails(list string) (map[string]bool, error) {
+	if list == "" {
+		return nil, nil
+	}
+	allowed := map[string]bool{}
+	for i, entry := range strings.Split(list, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		// The entry itself stays out of the message, because logs contain no email addresses.
+		if !validEmail.MatchString(entry) {
+			return nil, fmt.Errorf("ALLOWED_EMAILS: entry %d is not an email address; write addresses without quotes and separate them with commas", i+1)
+		}
+		allowed[normalizeEmail(entry)] = true
+	}
+	if len(allowed) == 0 {
+		return nil, errors.New("ALLOWED_EMAILS is set but contains no email address; add one, or remove the setting to allow everyone")
+	}
+	return allowed, nil
+}
+
+func normalizeEmail(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
 
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
@@ -121,6 +153,12 @@ func runMain(args []string) error {
 	google := NewGoogleOIDC(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.APIBaseURL+"/auth/google/callback")
 	srv := NewServer(store, prov, google, cfg.APIBaseURL, cfg.CookieSecret)
 	srv.site = siteInfo{Operator: cfg.OperatorName, Contact: cfg.ContactEmail}
+	srv.allowedEmails = cfg.AllowedEmails
+	if cfg.AllowedEmails == nil {
+		log.Print("any Google account can sign in; set ALLOWED_EMAILS to restrict it")
+	} else {
+		log.Printf("ALLOWED_EMAILS: %d address(es) can sign in", len(cfg.AllowedEmails))
+	}
 	if !srv.site.hasPolicy() {
 		log.Print("warning: set OPERATOR_NAME and CONTACT_EMAIL to publish the privacy policy and terms")
 	}

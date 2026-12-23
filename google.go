@@ -170,7 +170,7 @@ func (g *GoogleOIDC) verifyIDToken(ctx context.Context, rawJWT, nonce string) (G
 	}
 	return GoogleIdentity{
 		Sub:   claims.Sub,
-		Email: strings.ToLower(strings.TrimSpace(claims.Email)),
+		Email: normalizeEmail(claims.Email),
 	}, nil
 }
 

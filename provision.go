@@ -18,6 +18,7 @@ const (
 	// The privacy policy states this period.
 	inactiveMonths = 12
 	// Only permit geminipc's MCP, OAuth discovery/handshake, and signed file-link paths through the tunnel.
+	// geminipc has the same rule (publicPaths in its server.go), so change both together.
 	allowedIngressPathRegex = `^/(\.well-known/|oauth/|mcp/?$|link/)`
 )
 

@@ -288,6 +288,16 @@ WHERE login_id = ? AND status IN ('pending', 'google_verified') AND expires_at >
 	return n == 1, nil
 }
 
+// ResetAuthSession forgets the Google account of a sign-in, so that another one can be chosen.
+func (s *Store) ResetAuthSession(ctx context.Context, loginID string) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE auth_sessions
+SET status = 'pending', google_sub = '', email = ''
+WHERE login_id = ? AND status = 'google_verified'
+`, loginID)
+	return err
+}
+
 func (s *Store) DecideAuthSession(ctx context.Context, loginID, status string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 UPDATE auth_sessions

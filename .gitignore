@@ -9,6 +9,7 @@ geminipc-relay.exe
 *.db-shm
 .env
 .env.*
+relay.env
 
 # Site-specific cluster manifests and credentials
 /deploy/
