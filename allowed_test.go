@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"math/big"
 	"net/http"
@@ -112,25 +114,91 @@ func TestEmailRemovedBeforeApproval(t *testing.T) {
 		t.Errorf("approve: %d", code)
 	}
 	checkNothingStored(t, env)
+}
 
-	// The same link still works for an account on the list.
-	env.google.ident = GoogleIdentity{Sub: "sub-bob", Email: "bob@example.com"}
-	resp, err := browser.Get(env.ts.URL + "/auth/start?id=" + id)
-	if err != nil {
-		t.Fatal(err)
+// geminipc waits for the browser. After a refusal it must stop, but it only hears that the sign-in was denied, as after Cancel:
+// someone who gets another person to open their link must not learn whether that person's address is on the list, or banned.
+func TestRefusalEndsSignIn(t *testing.T) {
+	poll := func(t *testing.T, env *testEnv, id, verifier string) (int, string) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"login_id": id, "code_verifier": verifier, "origin_port": 3006})
+		resp, err := http.Post(env.ts.URL+"/v1/auth/poll", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(body))
 	}
-	resp.Body.Close()
-	to, err := resp.Location()
-	if err != nil {
-		t.Fatal(err)
+	const cancelled = `{"error":"sign-in was denied in the browser","status":"denied"}`
+	ban := func(t *testing.T, env *testEnv) {
+		if _, err := env.store.UpsertUser(context.Background(), "sub-alice", "alice@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.SetUserDisabled(context.Background(), "sub-alice", true); err != nil {
+			t.Fatal(err)
+		}
 	}
-	resp, err = browser.Get(env.ts.URL + "/auth/google/callback?code=c&state=" + to.Query().Get("state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if code := decide(t, env, browser, id, "approve"); code != 200 || count(t, env, `SELECT COUNT(*) FROM users WHERE google_sub = 'sub-bob'`) != 1 {
-		t.Errorf("another account: %d", code)
+	unlist := func(t *testing.T, env *testEnv) { allow(t, env, "bob@example.com") }
+	for name, tc := range map[string]struct {
+		before, after func(*testing.T, *testEnv) // the account reaches the page with Approve
+		decision      string
+		page, poll    int
+	}{
+		"not on the list":           {before: unlist, page: 403, poll: 403},
+		"banned":                    {before: ban, page: 403, poll: 403},
+		"taken off before approval": {after: unlist, decision: "approve", page: 403, poll: 403},
+		"banned before approval":    {after: ban, decision: "approve", page: 403, poll: 403},
+		"cancelled":                 {decision: "deny", page: 200, poll: 403},
+		"still deciding":            {page: 200, poll: 202},
+		"being deleted": {before: func(t *testing.T, env *testEnv) {
+			ban(t, env)
+			if err := errors.Join(env.store.SetUserDisabled(context.Background(), "sub-alice", false), env.store.MarkUserDeleting(context.Background(), "sub-alice")); err != nil {
+				t.Fatal(err)
+			}
+		}, page: 409, poll: 403},
+		"the check failed": {before: func(t *testing.T, env *testEnv) {
+			if _, err := env.store.db.Exec(`DROP TABLE banned_accounts`); err != nil {
+				t.Fatal(err)
+			}
+		}, page: 500, poll: 202}, // opening the link again may work
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t, 3, 190)
+			if tc.before != nil {
+				tc.before(t, env)
+			}
+			browser, id, resp, _ := openSignIn(t, env)
+			verifier, challenge := pkcePair()
+			if _, err := env.store.db.Exec(`UPDATE auth_sessions SET code_challenge = ?`, challenge); err != nil {
+				t.Fatal(err)
+			}
+			got := resp.StatusCode
+			if tc.after != nil {
+				tc.after(t, env)
+			}
+			if tc.decision != "" {
+				got = decide(t, env, browser, id, tc.decision)
+			}
+			if got != tc.page {
+				t.Errorf("page: %d", got)
+			}
+			code, body := poll(t, env, id, verifier)
+			if code != tc.poll || (code == 403) != (body == cancelled) {
+				t.Errorf("poll: %d %s", code, body)
+			}
+			if code, body := poll(t, env, id, "x"); code != 403 || strings.Contains(body, "denied") {
+				t.Errorf("without the verifier: %d %s", code, body)
+			}
+			if tc.poll == 403 && tc.decision != "deny" {
+				if n := count(t, env, `SELECT COUNT(*) FROM auth_sessions WHERE google_sub != '' OR email != ''`); n != 0 {
+					t.Error("the refused account is still in the session")
+				}
+				if resp, err := browser.Get(env.ts.URL + "/auth/start?id=" + id); err != nil || resp.StatusCode != 400 {
+					t.Errorf("the link still works: %v %v", resp, err)
+				}
+			}
+		})
 	}
 }
 

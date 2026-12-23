@@ -288,12 +288,12 @@ WHERE login_id = ? AND status IN ('pending', 'google_verified') AND expires_at >
 	return n == 1, nil
 }
 
-// ResetAuthSession forgets the Google account of a sign-in, so that another one can be chosen.
-func (s *Store) ResetAuthSession(ctx context.Context, loginID string) error {
+// RefuseAuthSession ends a sign-in and forgets its Google account.
+func (s *Store) RefuseAuthSession(ctx context.Context, loginID string) error {
 	_, err := s.db.ExecContext(ctx, `
 UPDATE auth_sessions
-SET status = 'pending', google_sub = '', email = ''
-WHERE login_id = ? AND status = 'google_verified'
+SET status = 'denied', google_sub = '', email = ''
+WHERE login_id = ? AND status IN ('pending', 'google_verified')
 `, loginID)
 	return err
 }

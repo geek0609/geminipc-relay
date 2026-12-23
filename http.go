@@ -179,10 +179,10 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.emailAllowed(ident.Email) {
-		s.renderNotAllowed(w)
+		s.renderNotAllowed(w, r, sess.LoginID)
 		return
 	}
-	if !s.accountAllowed(w, r, ident.Sub) {
+	if !s.accountAllowed(w, r, sess.LoginID, ident.Sub) {
 		return
 	}
 	updated, err := s.store.MarkAuthSessionGoogleVerified(r.Context(), sess.LoginID, ident.Sub, ident.Email)
@@ -197,19 +197,30 @@ func (s *Server) emailAllowed(email string) bool {
 	return s.allowedEmails == nil || s.allowedEmails[normalizeEmail(email)]
 }
 
-func (s *Server) renderNotAllowed(w http.ResponseWriter) {
-	s.renderHTML(w, 403, "Account not allowed", "This service only accepts certain Google accounts, and this isn't one of them. To use another account, open the sign-in link from your terminal again. To get access, ask the person who runs this service.")
+// endRefused stops the geminipc that waits for this sign-in. It hears the same as after Cancel, and only the browser says why:
+// whoever started the sign-in may have sent the link to someone else to find out if that person's account is accepted.
+func (s *Server) endRefused(r *http.Request, loginID string) {
+	if err := s.store.RefuseAuthSession(r.Context(), loginID); err != nil {
+		log.Printf("end refused sign-in: %v", err)
+	}
 }
 
-// accountAllowed shows why a Google account can't sign in, and returns false.
-func (s *Server) accountAllowed(w http.ResponseWriter, r *http.Request, sub string) bool {
+func (s *Server) renderNotAllowed(w http.ResponseWriter, r *http.Request, loginID string) {
+	s.endRefused(r, loginID)
+	s.renderHTML(w, 403, "Account not allowed", "This service only accepts certain Google accounts, and this isn't one of them. To use another account, start geminipc again in your terminal. To get access, ask the person who runs this service.")
+}
+
+// accountAllowed shows why a Google account can't sign in, and returns false. A refusal ends the sign-in, a failed check does not.
+func (s *Server) accountAllowed(w http.ResponseWriter, r *http.Request, loginID, sub string) bool {
 	err := s.prov.CheckAccount(r.Context(), sub)
 	switch {
 	case err == nil:
 		return true
 	case errors.Is(err, ErrUserDisabled):
+		s.endRefused(r, loginID)
 		s.renderHTML(w, 403, "Account disabled", "This Google account is not allowed to use this service.")
 	case errors.Is(err, ErrAccountDeleting):
+		s.endRefused(r, loginID)
 		s.renderHTML(w, 409, "Deletion in progress", "The data of this account is still being deleted. Try again in about 15 minutes.")
 	default:
 		log.Printf("check account: %v", err)
@@ -247,15 +258,12 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	// The list may have changed since the callback, which saved the address in the session.
 	if !s.emailAllowed(sess.Email) {
-		if err := s.store.ResetAuthSession(r.Context(), sess.LoginID); err != nil {
-			log.Printf("reset refused sign-in: %v", err)
-		}
-		s.renderNotAllowed(w)
+		s.renderNotAllowed(w, r, sess.LoginID)
 		return
 	}
 	// The account is saved only now, so cancelling leaves nothing behind. It has to exist before the session is approved,
 	// because geminipc may ask for its tunnel right after that.
-	if !s.accountAllowed(w, r, sess.GoogleSub) {
+	if !s.accountAllowed(w, r, sess.LoginID, sess.GoogleSub) {
 		return
 	}
 	user, err := s.store.UpsertUser(r.Context(), sess.GoogleSub, sess.Email)
@@ -264,7 +272,7 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 		s.renderHTML(w, 500, "Server error", "Could not save your account. Start geminipc again in your terminal.")
 		return
 	}
-	if (user.DisabledAt != "" || user.DeletingAt != "") && !s.accountAllowed(w, r, sess.GoogleSub) {
+	if (user.DisabledAt != "" || user.DeletingAt != "") && !s.accountAllowed(w, r, sess.LoginID, sess.GoogleSub) {
 		return
 	}
 	ok, err = s.store.DecideAuthSession(r.Context(), sess.LoginID, "approved")

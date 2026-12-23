@@ -118,6 +118,8 @@ A computer that used another relay gets a new address, so add it to Gemini again
 
 With `ALLOWED_EMAILS`, only the listed Google accounts can sign in. Capital letters and spaces around an address don't matter. The relay doesn't start if an entry isn't an address. It has no wildcards, so list each person. Prefer Gmail and Google Workspace addresses. For others, Google [can't be sure](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) that the address still belongs to the same person.
 
+A refused person sees the reason in the browser, and their geminipc stops waiting. It only hears that the sign-in was denied, as after Cancel.
+
 The list only applies to new sign-ins. Removing an address doesn't disconnect that person's computers. To do that, ban the account too:
 
     docker exec geminipc-relay geminipc-relay admin ban friend@gmail.com
