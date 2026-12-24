@@ -40,7 +40,15 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// A Kubernetes probe waits one second by default. A probe that hangs up says nothing about the database.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 500*time.Millisecond)
 	defer cancel()
-	err := s.store.Check(ctx)
+	// SQLite waits for a lock without looking at the context, so the answer doesn't wait for SQLite.
+	checked := make(chan error, 1)
+	go func() { checked <- s.store.Check(ctx) }()
+	var err error
+	select {
+	case err = <-checked:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	failing := s.health.record(err)
 	switch {
 	case err == nil:

@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -65,6 +67,40 @@ func TestHealthz(t *testing.T) {
 	env.store.db.Close()
 	if code, _ := get(); code != 200 {
 		t.Errorf("a new problem right after: %d", code)
+	}
+}
+
+// Another program holds the database, so SQLite waits for its lock for up to 5 seconds and doesn't look at the context.
+func TestHealthzAnswersWhileDatabaseIsLocked(t *testing.T) {
+	env := newTestEnv(t, 3, 190)
+	captureLog(t)
+	var path string
+	if err := env.store.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	// In WAL mode only rare moments, such as recovery, block a reader. Without it, any writer does.
+	if _, err := env.store.db.Exec(`PRAGMA journal_mode = DELETE`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	other.SetMaxOpenConns(1)
+	if _, err := other.Exec(`BEGIN EXCLUSIVE`); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		begin := time.Now()
+		w := httptest.NewRecorder()
+		env.srv.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
+		if d := time.Since(begin); w.Code != 200 || d > 900*time.Millisecond {
+			t.Errorf("%d after %s", w.Code, d)
+		}
+	}
+	if _, err := other.Exec(`ROLLBACK`); err != nil {
+		t.Fatal(err)
 	}
 }
 
