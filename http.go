@@ -42,8 +42,9 @@ type Server struct {
 	// allowedEmails limits who can sign in. nil allows everyone.
 	allowedEmails map[string]bool
 
-	startLimit *rateLimiter
-	pollLimit  *rateLimiter
+	startLimit   *rateLimiter
+	pollLimit    *rateLimiter
+	connectLimit *rateLimiter
 }
 
 func NewServer(store *Store, prov *Provisioner, google GoogleAuth, apiBaseURL, cookieSecret string) *Server {
@@ -57,6 +58,9 @@ func NewServer(store *Store, prov *Provisioner, google GoogleAuth, apiBaseURL, c
 		secureCookie: strings.HasPrefix(base, "https://"),
 		startLimit:   newRateLimiter(15, time.Minute),
 		pollLimit:    newRateLimiter(90, time.Minute),
+		// For each computer. The worst connection makes geminipc ask about 19 times in 5 minutes. All computers share
+		// Cloudflare's limit of 1200 calls in 5 minutes, and one request takes up to about 5 of them.
+		connectLimit: newRateLimiter(30, 5*time.Minute),
 	}
 }
 
@@ -384,6 +388,12 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	m, u, code, msg := s.authenticateMachine(r)
 	if code != 0 {
 		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	// Any answer except 401 and 403 makes geminipc use its saved tunnel, or try again later.
+	if !s.connectLimit.allow(m.UserSub + "/" + m.MachineID) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, 429, map[string]string{"error": "this computer connected too often; wait a few minutes and try again"})
 		return
 	}
 	var req struct {
