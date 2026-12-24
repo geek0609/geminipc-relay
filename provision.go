@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"strings"
 	"time"
@@ -34,6 +35,9 @@ type Provisioner struct {
 	store *Store
 	cf    CFClient
 	cfg   ProvisionConfig
+
+	// dnsLocks holds one lock for each group of hostnames. See lockDNS.
+	dnsLocks [64]chan struct{}
 }
 
 func NewProvisioner(store *Store, cf CFClient, cfg ProvisionConfig) *Provisioner {
@@ -47,7 +51,25 @@ func NewProvisioner(store *Store, cf CFClient, cfg ProvisionConfig) *Provisioner
 		cfg.IdleReapDays = defaultIdleReapDays
 	}
 	cfg.BaseDomain = strings.ToLower(strings.Trim(strings.TrimSpace(cfg.BaseDomain), "."))
-	return &Provisioner{store: store, cf: cf, cfg: cfg}
+	p := &Provisioner{store: store, cf: cf, cfg: cfg}
+	for i := range p.dnsLocks {
+		p.dnsLocks[i] = make(chan struct{}, 1)
+	}
+	return p
+}
+
+// lockDNS keeps a cleanup from deleting a DNS record while a setup points it to a new tunnel.
+// The generation alone can't do that, because it may change after it was checked and before Cloudflare deletes the record.
+func (p *Provisioner) lockDNS(ctx context.Context, hostname string) (unlock func(), err error) {
+	h := fnv.New32a()
+	h.Write([]byte(hostname))
+	lock := p.dnsLocks[h.Sum32()%uint32(len(p.dnsLocks))]
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // DeriveHostname produces a deterministic, single-level subdomain covered by Cloudflare Universal SSL
@@ -161,11 +183,7 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 	}
 
 	// 3. Ensure single proxied CNAME points to <tunnel_id>.cfargotunnel.com.
-	dnsID, err := p.ensureDNS(ctx, m.Hostname, m.DNSRecordID, tun.ID+".cfargotunnel.com")
-	if err != nil {
-		return ProvisionResult{}, err
-	}
-	gen, err = p.store.RecordDNS(ctx, userSub, machineID, dnsID, gen)
+	gen, err = p.pointDNS(ctx, m, tun.ID, gen)
 	if err != nil {
 		p.discardIfDeleted(ctx, err, m)
 		return ProvisionResult{}, err
@@ -185,6 +203,19 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 		TunnelToken: token,
 		Reused:      false,
 	}, nil
+}
+
+func (p *Provisioner) pointDNS(ctx context.Context, m Machine, tunnelID string, gen int64) (int64, error) {
+	unlock, err := p.lockDNS(ctx, m.Hostname)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	dnsID, err := p.ensureDNS(ctx, m.Hostname, m.DNSRecordID, tunnelID+".cfargotunnel.com")
+	if err != nil {
+		return 0, err
+	}
+	return p.store.RecordDNS(ctx, m.UserSub, m.MachineID, dnsID, gen)
 }
 
 func (p *Provisioner) ensureDNS(ctx context.Context, hostname, preferredID, target string) (string, error) {
@@ -229,7 +260,7 @@ func (p *Provisioner) ensureDNS(ctx context.Context, hostname, preferredID, targ
 	return p.cf.CreateDNSRecord(ctx, desired)
 }
 
-// Unlink revokes credentials immediately in DB, then removes the DNS record and tunnel from Cloudflare.
+// Unlink revokes credentials immediately in DB, then removes the tunnel and DNS record from Cloudflare.
 func (p *Provisioner) Unlink(ctx context.Context, userSub, machineID string, forceDisconnect bool) error {
 	m, err := p.store.ClaimRevoke(ctx, userSub, machineID)
 	if errors.Is(err, ErrNotFound) {
@@ -238,7 +269,10 @@ func (p *Provisioner) Unlink(ctx context.Context, userSub, machineID string, for
 	if err != nil {
 		return err
 	}
-	return p.teardownResources(ctx, m, forceDisconnect, false)
+	if err := p.teardownResources(ctx, m, forceDisconnect, false); !errors.Is(err, ErrClaimLost) {
+		return err
+	}
+	return nil
 }
 
 func (p *Provisioner) deleteTunnel(ctx context.Context, tunnelID string, forceDisconnect bool) error {
@@ -249,28 +283,44 @@ func (p *Provisioner) deleteTunnel(ctx context.Context, tunnelID string, forceDi
 		}
 		err = p.cf.DeleteTunnel(ctx, tunnelID)
 	}
-	if errors.Is(err, ErrNotFound) {
+	var pe PauseError
+	if err == nil || errors.Is(err, ErrNotFound) {
 		return nil
+	}
+	if !errors.Is(err, ErrTunnelInUse) && !errors.As(err, &pe) {
+		// A cleanup that failed after this step deletes the tunnel again, and Cloudflare may refuse that in its own way.
+		if _, gerr := p.cf.GetTunnel(ctx, tunnelID); errors.Is(gerr, ErrNotFound) {
+			return nil
+		}
 	}
 	return err
 }
 
+// teardownResources removes what a machine has at Cloudflare. The tunnel goes first: if that fails, the computer may
+// still be connected, and without its DNS record it would be unreachable without noticing.
+// It returns ErrClaimLost if the computer came back meanwhile. Its setup then takes over the DNS record.
 func (p *Provisioner) teardownResources(ctx context.Context, m Machine, forceDisconnect, markReleased bool) error {
-	if m.DNSRecordID != "" {
-		if err := p.cf.DeleteDNSRecord(ctx, m.DNSRecordID); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
 	if m.TunnelID != "" {
 		if err := p.deleteTunnel(ctx, m.TunnelID, forceDisconnect); err != nil {
 			return err
 		}
 	}
-	err := p.store.ClearMachineResources(ctx, m.UserSub, m.MachineID, m.Generation, markReleased)
-	if errors.Is(err, ErrClaimLost) {
-		return nil
+	unlock, err := p.lockDNS(ctx, m.Hostname)
+	if err != nil {
+		return err
 	}
-	return err
+	defer unlock()
+	if now, err := p.store.GetMachine(ctx, m.UserSub, m.MachineID); errors.Is(err, ErrNotFound) || err == nil && now.Generation != m.Generation {
+		return ErrClaimLost
+	} else if err != nil {
+		return err
+	}
+	if m.DNSRecordID != "" {
+		if err := p.cf.DeleteDNSRecord(ctx, m.DNSRecordID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return p.store.ClearMachineResources(ctx, m.UserSub, m.MachineID, m.Generation, markReleased)
 }
 
 // ReapIdle frees Cloudflare tunnels and DNS records for machines inactive longer than IdleReapDays,
@@ -318,7 +368,7 @@ func (p *Provisioner) ReapIdle(ctx context.Context) (int, error) {
 
 		// Never force-disconnect during idle reap: if the user reconnected mid-sweep, keep it alive.
 		if err := p.teardownResources(ctx, m, false, true); err != nil {
-			if errors.Is(err, ErrTunnelInUse) {
+			if errors.Is(err, ErrTunnelInUse) || errors.Is(err, ErrClaimLost) {
 				continue
 			}
 			var pe PauseError
@@ -361,6 +411,13 @@ func (p *Provisioner) CheckAccount(ctx context.Context, userSub string) error {
 
 // removeByName deletes what Cloudflare has under a machine's names. A setup that was cut off may not have saved the IDs.
 func (p *Provisioner) removeByName(ctx context.Context, m Machine) error {
+	tun, err := p.cf.FindTunnelByName(ctx, m.TunnelName)
+	if err == nil {
+		err = p.deleteTunnel(ctx, tun.ID, true)
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
 	records, err := p.cf.ListDNSRecords(ctx, m.Hostname)
 	if err != nil {
 		return err
@@ -370,14 +427,7 @@ func (p *Provisioner) removeByName(ctx context.Context, m Machine) error {
 			return err
 		}
 	}
-	tun, err := p.cf.FindTunnelByName(ctx, m.TunnelName)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return p.deleteTunnel(ctx, tun.ID, true)
+	return nil
 }
 
 // discardIfDeleted removes what a setup just created if the account was deleted meanwhile, because no row points to it any more.
@@ -444,7 +494,7 @@ func (p *Provisioner) CleanUp(ctx context.Context) error {
 		revoked := m.Status == "revoked"
 		if err := p.teardownResources(ctx, m, revoked, !revoked); errors.As(err, &pe) {
 			return err
-		} else if err != nil {
+		} else if err != nil && !errors.Is(err, ErrClaimLost) {
 			log.Printf("cleanup: teardown %s: %v", m.Hostname, err)
 		}
 	}

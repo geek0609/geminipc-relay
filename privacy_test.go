@@ -288,7 +288,8 @@ func TestDeleteDuringSetup(t *testing.T) {
 					tunnels, dns := env.cf.tunnels, env.cf.dns
 					env.cf.tunnels, env.cf.dns = map[string]*CFTunnel{}, map[string]CFDNSRecord{} // Cloudflare's lists lag behind
 					env.cf.mu.Unlock()
-					if err := env.prov.FinishDeletion(ctx, "sub-alice"); err != nil {
+					// from another process, as admin delete-user does
+					if err := NewProvisioner(env.store, env.cf, env.prov.cfg).FinishDeletion(ctx, "sub-alice"); err != nil {
 						t.Fatal(err)
 					}
 					env.cf.mu.Lock()
