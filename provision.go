@@ -484,15 +484,10 @@ func (p *Provisioner) discardIfRemoved(ctx context.Context, m Machine) {
 	case errors.Is(err, ErrNotFound):
 		err = p.removeResources(ctx, m, true)
 	case err == nil && (now.Status == "revoked" || now.Status == "released"):
-		released := now.Status == "released"
-		if now, err = p.store.ClaimLeftover(ctx, now); err != nil {
-			break
-		}
-		if err = p.teardownResources(ctx, now, true, released); err != nil && !errors.Is(err, ErrClaimLost) {
-			// No ID is saved, so only this status makes CleanUp try again.
-			if serr := p.store.MarkUnfinished(context.WithoutCancel(ctx), now); serr != nil {
-				log.Printf("mark %s for cleanup: %v", now.Hostname, serr)
-			}
+		// If this fails, CleanUp tries again.
+		if now, err = p.store.ClaimLeftover(ctx, now); err == nil {
+			revoked := now.Status == "revoked"
+			err = p.teardownResources(ctx, now, revoked, !revoked)
 		}
 	}
 	if err != nil && !errors.Is(err, ErrClaimLost) {

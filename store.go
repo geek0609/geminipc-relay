@@ -829,7 +829,7 @@ func (s *Store) EraseUser(ctx context.Context, sub, banID string) error {
 	var left int
 	if err := tx.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM machines
-WHERE user_sub = ? AND (status != 'revoked' OR tunnel_id != '' OR dns_record_id != '')
+WHERE user_sub = ? AND (status != 'revoked' OR tunnel_id != '' OR dns_record_id != '' OR tunnel_released_at = '')
 `, sub).Scan(&left); err != nil {
 		return err
 	}
@@ -854,10 +854,11 @@ WHERE user_sub = ? AND (status != 'revoked' OR tunnel_id != '' OR dns_record_id 
 }
 
 // ListLeftoverMachines finds machines whose cleanup or setup failed before the given times.
+// Only a finished cleanup sets tunnel_released_at, so it also shows one that failed without knowing any ID.
 func (s *Store) ListLeftoverMachines(ctx context.Context, revokedBefore, setupBefore time.Time) ([]Machine, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT `+machineColumns+` FROM machines
-WHERE (status = 'revoked' AND (tunnel_id != '' OR dns_record_id != '') AND updated_at < ?)
+WHERE (status IN ('revoked', 'released') AND (tunnel_id != '' OR dns_record_id != '' OR tunnel_released_at = '') AND updated_at < ?)
    OR (status = 'provisioning' AND updated_at < ?)
 ORDER BY updated_at ASC
 `, revokedBefore.UTC().Format(time.RFC3339Nano), setupBefore.UTC().Format(time.RFC3339Nano))
@@ -876,10 +877,10 @@ ORDER BY updated_at ASC
 	return list, rows.Err()
 }
 
-// ClaimLeftover takes over a machine from ListLeftoverMachines, unless it changed since.
+// ClaimLeftover takes over a machine for a cleanup, unless it changed since. ListLeftoverMachines finds it until that is done.
 func (s *Store) ClaimLeftover(ctx context.Context, m Machine) (Machine, error) {
 	res, err := s.db.ExecContext(ctx, `
-UPDATE machines SET generation = generation + 1, updated_at = ?
+UPDATE machines SET generation = generation + 1, tunnel_released_at = '', updated_at = ?
 WHERE user_sub = ? AND machine_id = ? AND generation = ? AND status = ?
 `, nowISO(), m.UserSub, m.MachineID, m.Generation, m.Status)
 	if err != nil {
@@ -890,15 +891,6 @@ WHERE user_sub = ? AND machine_id = ? AND generation = ? AND status = ?
 	}
 	m.Generation++
 	return m, nil
-}
-
-// MarkUnfinished makes a claimed machine look like a setup that never finished, so that the next cleanup removes it.
-func (s *Store) MarkUnfinished(ctx context.Context, m Machine) error {
-	_, err := s.db.ExecContext(ctx, `
-UPDATE machines SET status = 'provisioning', updated_at = ?
-WHERE user_sub = ? AND machine_id = ? AND generation = ?
-`, nowISO(), m.UserSub, m.MachineID, m.Generation)
-	return err
 }
 
 // DeleteInactive forgets machines that were disconnected before cutoff, then accounts without machines.

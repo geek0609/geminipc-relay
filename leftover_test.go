@@ -66,6 +66,36 @@ func TestLostAnswerOfConnectedComputer(t *testing.T) {
 	}
 }
 
+// TestLogoutFailsAfterLostAnswer logs out a computer whose last setup created a tunnel without saving its ID.
+func TestLogoutFailsAfterLostAnswer(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, 3, 190)
+	_, token := login(t, env, "machine-noid-0001")
+	makeIdle(t, env)
+	if n, err := env.prov.ReapIdle(ctx); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	fail := func() error { return errCF }
+	trap(env, map[string]func() error{"CreateTunnel": fail, "DeleteTunnel": fail})
+	if code := post(t, env, "/v1/tunnels/connect", token); code != 502 {
+		t.Errorf("connect: %d", code)
+	}
+	if code := post(t, env, "/v1/tunnels/unlink", token); code != 500 {
+		t.Errorf("logout: %d", code)
+	}
+	trap(env, nil)
+	age(t, env, 20*time.Minute)
+	if err := env.prov.CleanUp(ctx); err != nil || len(env.cf.tunnels) != 0 {
+		t.Errorf("%d tunnels left, %v", len(env.cf.tunnels), err)
+	}
+	// A finished cleanup is not repeated.
+	calls := env.cf.deleteCalls
+	age(t, env, 20*time.Minute)
+	if list, err := env.store.ListLeftoverMachines(ctx, time.Now(), time.Now()); err != nil || len(list) != 0 || env.cf.deleteCalls != calls {
+		t.Errorf("still in the list: %v, %v", list, err)
+	}
+}
+
 // TestCleanupDuringSetup removes a machine at the moment when its setup has just created something.
 func TestCleanupDuringSetup(t *testing.T) {
 	ctx := context.Background()
