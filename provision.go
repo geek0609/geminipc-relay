@@ -122,7 +122,7 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 				existing.TunnelReleasedAt == "" && existing.OriginPort == originPort {
 				if _, err := p.cf.GetTunnel(ctx, existing.TunnelID); err == nil {
 					if tok, err := p.cf.GetTunnelToken(ctx, existing.TunnelID); err == nil {
-						_ = p.store.TouchMachineConnected(ctx, userSub, machineID)
+						logDBError("save last connection", p.store.TouchMachineConnected(ctx, userSub, machineID))
 						return ProvisionResult{
 							Hostname:    existing.Hostname,
 							TunnelID:    existing.TunnelID,
@@ -146,6 +146,11 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 		ctx, userSub, machineID, machineLabel, hostname, tunnelName,
 		originPort, p.cfg.MaxMachinesPerUser, p.cfg.MaxActiveDNSRecords,
 	)
+	if errors.Is(err, ErrZoneCapacityReached) {
+		n, cerr := p.store.CountDNSRecords(ctx)
+		logDBError("count DNS records", cerr)
+		log.Printf("full: %d of %d DNS records are in use, so host=%s was refused", n, p.cfg.MaxActiveDNSRecords, hostname)
+	}
 	if err != nil {
 		return ProvisionResult{}, err
 	}

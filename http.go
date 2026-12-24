@@ -45,6 +45,8 @@ type Server struct {
 	// allowedEmails limits who can sign in. nil allows everyone.
 	allowedEmails map[string]bool
 
+	health dbHealth
+
 	startLimit   *rateLimiter
 	siteLimit    *rateLimiter
 	pollLimit    *rateLimiter
@@ -91,10 +93,6 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		mux.ServeHTTP(w, r)
 	})
-}
-
-func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleAuthStartAPI(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +155,7 @@ func (s *Server) handleAuthStartAPI(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBrowserStart(w http.ResponseWriter, r *http.Request) {
 	loginID := strings.TrimSpace(r.URL.Query().Get("id"))
 	sess, err := s.store.GetAuthSession(r.Context(), loginID)
+	logDBError("open sign-in", err)
 	if err != nil || time.Now().UTC().After(sess.ExpiresAt) || (sess.Status != "pending" && sess.Status != "google_verified") {
 		s.renderHTML(w, 400, "Link expired", "This sign-in link has expired or was already used. Start geminipc again in your terminal.")
 		return
@@ -177,6 +176,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess, err := s.store.GetAuthSessionByState(r.Context(), state)
+	logDBError("google callback", err)
 	if err != nil || time.Now().UTC().After(sess.ExpiresAt) {
 		s.renderHTML(w, 400, "Link expired", "This sign-in session expired. Start geminipc again in your terminal.")
 		return
@@ -201,6 +201,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.store.MarkAuthSessionGoogleVerified(r.Context(), sess.LoginID, ident.Sub, ident.Email)
+	logDBError("save google account", err)
 	if err != nil || !updated {
 		s.renderHTML(w, 400, "Link expired", "This sign-in session is no longer valid. Start geminipc again.")
 		return
@@ -255,6 +256,7 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 	decision := r.PostFormValue("decision")
 
 	sess, err := s.store.GetAuthSession(r.Context(), loginID)
+	logDBError("approve", err)
 	if err != nil || time.Now().UTC().After(sess.ExpiresAt) || sess.Status != "google_verified" {
 		s.renderHTML(w, 400, "Link expired", "This sign-in session has expired or was already completed.")
 		return
@@ -291,6 +293,7 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok, err = s.store.DecideAuthSession(r.Context(), sess.LoginID, "approved")
+	logDBError("approve", err)
 	if err != nil || !ok {
 		s.renderHTML(w, 400, "Already handled", "This sign-in request was already processed or expired.")
 		return
@@ -415,6 +418,11 @@ func (s *Server) authenticateMachine(r *http.Request) (Machine, User, int, strin
 	m, u, err := s.store.LookupMachineByTokenHash(r.Context(), hashToken(token))
 	if errors.Is(err, ErrUserDisabled) {
 		return Machine{}, User{}, 403, "this Google account has been disabled"
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		// Not 401, because that ends a running geminipc and tells the user to sign in again.
+		log.Printf("check token: %v", err)
+		return Machine{}, User{}, 500, "could not check the sign-in; try again in a moment"
 	}
 	if err != nil {
 		return Machine{}, User{}, 401, "invalid or revoked sign-in; run geminipc login"

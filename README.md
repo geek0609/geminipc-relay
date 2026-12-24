@@ -136,7 +136,9 @@ Without `SERVER_SALT`, a restored relay gives every computer a new address.
 
 ## Operations
 
-Use GET /healthz for a health check. `/` describes the service, and `/privacy` and `/terms` hold its policy and terms. They describe what this code does, so change them together, and read them before you publish your own relay. The part about backups describes our server, so adapt it to yours.
+Use GET /healthz for a health check. It also reads from the database. If that fails, the answer says `"database":"failing"`, and after 3 minutes its status is 503, so a short problem doesn't restart the relay. The log has a line when the database stops working and when it works again.
+
+`/` describes the service, and `/privacy` and `/terms` hold its policy and terms. They describe what this code does, so change them together, and read them before you publish your own relay. The part about backups describes our server, so adapt it to yours.
 
 Users can delete their account with `geminipc delete-account`, which calls `POST /v1/account/delete`. `admin delete-user` does the same. If the account is banned, only a keyed hash of its Google account ID is kept, and `admin unban` accepts that ID. The relay retries unfinished cleanups every 15 minutes and deletes accounts after 12 months without use, except banned ones and those with a custom limit.
 
@@ -148,3 +150,5 @@ Run administration commands on the server with access to the same database and c
     geminipc-relay admin delete-user user@example.org
     geminipc-relay admin set-limit user@example.org 5
     geminipc-relay admin reap
+
+`admin list` ends with the number of DNS records in use. At the limit, the log says `full:` for each computer that is refused.

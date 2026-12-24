@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -177,7 +178,9 @@ func runMain(args []string) error {
 			case <-ctx.Done():
 				return
 			case <-sessionTick.C:
-				if n, err := store.DeleteExpiredAuthSessions(ctx, time.Now().UTC().Add(-1*time.Hour)); err == nil && n > 0 {
+				if n, err := store.DeleteExpiredAuthSessions(ctx, time.Now().UTC().Add(-1*time.Hour)); err != nil {
+					log.Printf("could not delete expired auth sessions: %v", err)
+				} else if n > 0 {
 					log.Printf("cleaned %d expired auth sessions", n)
 				}
 				if err := prov.CleanUp(ctx); err != nil {
@@ -223,6 +226,27 @@ func runMain(args []string) error {
 	}
 }
 
+func listMachines(ctx context.Context, store *Store, maxDNS int, w io.Writer) error {
+	rows, err := store.ListAllMachines(ctx)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "EMAIL\tDISABLED\tHOSTNAME\tSTATUS\tLABEL\tLAST_CONNECTED")
+	for _, r := range rows {
+		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\n", r.Email, r.UserDisabled, r.Hostname, r.Status, r.MachineLabel, r.LastConnectedAt)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	n, err := store.CountDNSRecords(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "\n%d of %d DNS records in use\n", n, maxDNS)
+	return err
+}
+
 func runAdmin(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: geminipc-relay admin <list|ban <email|hostname>|unban <email|ban-id>|delete-user <email|hostname>|set-limit <email> <n>|reap>")
@@ -250,16 +274,7 @@ func runAdmin(args []string) error {
 
 	switch args[0] {
 	case "list":
-		rows, err := store.ListAllMachines(ctx)
-		if err != nil {
-			return err
-		}
-		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "EMAIL\tDISABLED\tHOSTNAME\tSTATUS\tLABEL\tLAST_CONNECTED")
-		for _, r := range rows {
-			fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\n", r.Email, r.UserDisabled, r.Hostname, r.Status, r.MachineLabel, r.LastConnectedAt)
-		}
-		return tw.Flush()
+		return listMachines(ctx, store, cfg.MaxActiveDNSRecords, os.Stdout)
 	case "ban":
 		if len(args) != 2 {
 			return errors.New("usage: geminipc-relay admin ban <email|hostname>")

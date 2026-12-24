@@ -93,6 +93,18 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Check reads from the database file.
+func (s *Store) Check(ctx context.Context) error {
+	var n int
+	return s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM users LIMIT 1)`).Scan(&n)
+}
+
+// CountDNSRecords counts what ReserveMachine compares with the limit.
+func (s *Store) CountDNSRecords(ctx context.Context) (n int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM machines WHERE dns_record_id != ''`).Scan(&n)
+	return n, err
+}
+
 func (s *Store) migrate() error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS users (
