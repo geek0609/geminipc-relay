@@ -240,6 +240,15 @@ INSERT INTO auth_sessions (
 	return err
 }
 
+// DropOldestSignIns keeps the newest sign-ins that have no Google account yet. Expired ones go first, because they are older.
+func (s *Store) DropOldestSignIns(ctx context.Context, keep int) error {
+	_, err := s.db.ExecContext(ctx, `
+DELETE FROM auth_sessions WHERE login_id IN (
+	SELECT login_id FROM auth_sessions WHERE status = 'pending' ORDER BY expires_at DESC LIMIT -1 OFFSET ?
+)`, keep)
+	return err
+}
+
 func scanAuthSession(row interface{ Scan(...any) error }) (AuthSession, error) {
 	var sess AuthSession
 	var expStr, createdStr string

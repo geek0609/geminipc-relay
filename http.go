@@ -14,8 +14,8 @@ import (
 	"io"
 	"log"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,6 +27,9 @@ const (
 	authSessionTTL  = 10 * time.Minute
 	pollIntervalSec = 2
 	authCookieName  = "geminipc_auth"
+	// Sign-ins kept in the database while they wait for a Google account, about 3 MB. A flood shortens how long
+	// one can wait, but can't lock anyone out.
+	maxOpenSignIns = 5000
 )
 
 var validMachineID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
@@ -43,6 +46,7 @@ type Server struct {
 	allowedEmails map[string]bool
 
 	startLimit   *rateLimiter
+	siteLimit    *rateLimiter
 	pollLimit    *rateLimiter
 	connectLimit *rateLimiter
 }
@@ -57,6 +61,7 @@ func NewServer(store *Store, prov *Provisioner, google GoogleAuth, apiBaseURL, c
 		cookieSecret: []byte(cookieSecret),
 		secureCookie: strings.HasPrefix(base, "https://"),
 		startLimit:   newRateLimiter(15, time.Minute),
+		siteLimit:    newRateLimiter(60, time.Minute),
 		pollLimit:    newRateLimiter(90, time.Minute),
 		// For each computer. The worst connection makes geminipc ask about 19 times in 5 minutes. All computers share
 		// Cloudflare's limit of 1200 calls in 5 minutes, and one request takes up to about 5 of them.
@@ -93,7 +98,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthStartAPI(w http.ResponseWriter, r *http.Request) {
-	if !s.startLimit.allow(clientIP(r)) {
+	// A single home or server can have a /48 of IPv6 addresses, which is 65536 networks of its own. Some providers
+	// share one among customers, so requests over the smaller limit don't count here.
+	ip := clientIP(r)
+	if !s.startLimit.allow(networkOf(ip, 64)) || !s.siteLimit.allow(networkOf(ip, 48)) {
 		w.Header().Set("Retry-After", "60")
 		writeJSON(w, 429, map[string]string{"error": "too many login attempts; wait a minute and try again"})
 		return
@@ -133,6 +141,9 @@ func (s *Server) handleAuthStartAPI(w http.ResponseWriter, r *http.Request) {
 		log.Printf("auth/start create session: %v", err)
 		writeJSON(w, 500, map[string]string{"error": "could not start sign-in"})
 		return
+	}
+	if err := s.store.DropOldestSignIns(r.Context(), maxOpenSignIns); err != nil {
+		log.Printf("auth/start drop old sessions: %v", err)
 	}
 	writeJSON(w, 200, map[string]any{
 		"login_id":      sess.LoginID,
@@ -288,7 +299,7 @@ func (s *Server) handleBrowserApprove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
-	if !s.pollLimit.allow(clientIP(r)) {
+	if !s.pollLimit.allow(networkOf(clientIP(r), 64)) {
 		w.Header().Set("Retry-After", "5")
 		writeJSON(w, 429, map[string]string{"error": "polling too fast"})
 		return
@@ -609,15 +620,21 @@ func sanitizeLabel(s string) string {
 	return b.String()
 }
 
-func clientIP(r *http.Request) string {
-	if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
-		return cfIP
+// clientIP trusts the header only because nothing but Cloudflare can reach the relay. See the README.
+func clientIP(r *http.Request) netip.Addr {
+	if ip, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))); err == nil {
+		return ip.Unmap()
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
+	addr, _ := netip.ParseAddrPort(r.RemoteAddr)
+	return addr.Addr().Unmap()
+}
+
+// networkOf returns what a rate limit counts: an IPv4 address, or the network that an IPv6 address belongs to.
+func networkOf(ip netip.Addr, bits int) string {
+	if prefix, err := ip.Prefix(bits); err == nil && ip.Is6() {
+		return prefix.String()
 	}
-	return r.RemoteAddr
+	return ip.String()
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -672,39 +689,57 @@ func (s *Server) renderApprovePage(w http.ResponseWriter, loginID, csrfToken, us
 	s.renderPage(w, 200, pageData{Title: "Confirm sign-in", State: "verify", LoginID: loginID, CSRFToken: csrfToken, Code: userCode, Label: label, Email: email})
 }
 
+// maxRateKeys limits the memory of a rate limiter.
+const maxRateKeys = 10000
+
+// rateLimiter allows max requests for each key in a window, which starts with the first request.
 type rateLimiter struct {
 	mu      sync.Mutex
 	max     int
 	window  time.Duration
-	entries map[string][]time.Time
+	entries map[string]rateWindow
+}
+
+type rateWindow struct {
+	start time.Time
+	n     int
 }
 
 func newRateLimiter(max int, window time.Duration) *rateLimiter {
-	return &rateLimiter{max: max, window: window, entries: map[string][]time.Time{}}
+	return &rateLimiter{max: max, window: window, entries: map[string]rateWindow{}}
 }
 
 func (l *rateLimiter) allow(key string) bool {
 	now := time.Now()
-	cutoff := now.Add(-l.window)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.entries) > 2000 {
-		for k, times := range l.entries {
-			if len(times) == 0 || times[len(times)-1].Before(cutoff) {
-				delete(l.entries, k)
-			}
-		}
+	e, known := l.entries[key]
+	if !known && len(l.entries) >= maxRateKeys {
+		l.makeRoom(now)
 	}
-	kept := l.entries[key][:0]
-	for _, t := range l.entries[key] {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
+	if now.Sub(e.start) >= l.window {
+		e = rateWindow{start: now}
 	}
-	if len(kept) >= l.max {
-		l.entries[key] = kept
+	if e.n >= l.max {
 		return false
 	}
-	l.entries[key] = append(kept, now)
+	e.n++
+	l.entries[key] = e
 	return true
+}
+
+// makeRoom removes what is over. If that isn't enough, it forgets a tenth of the rest, because refusing new keys
+// would let a flood lock everyone out.
+func (l *rateLimiter) makeRoom(now time.Time) {
+	for k, e := range l.entries {
+		if now.Sub(e.start) >= l.window {
+			delete(l.entries, k)
+		}
+	}
+	for k := range l.entries {
+		if len(l.entries) <= maxRateKeys*9/10 {
+			return
+		}
+		delete(l.entries, k)
+	}
 }
