@@ -47,6 +47,8 @@ type Server struct {
 
 	health dbHealth
 
+	setupWait time.Duration // for one try of a sign-in
+
 	startLimit   *rateLimiter
 	siteLimit    *rateLimiter
 	pollLimit    *rateLimiter
@@ -62,6 +64,7 @@ func NewServer(store *Store, prov *Provisioner, google GoogleAuth, apiBaseURL, c
 		apiBaseURL:   base,
 		cookieSecret: []byte(cookieSecret),
 		secureCookie: strings.HasPrefix(base, "https://"),
+		setupWait:    18 * time.Second,
 		startLimit:   newRateLimiter(15, time.Minute),
 		siteLimit:    newRateLimiter(60, time.Minute),
 		pollLimit:    newRateLimiter(90, time.Minute),
@@ -353,8 +356,10 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// geminipc hangs up after 20 seconds and asks again. The state of the sign-in must be right by then.
+	// geminipc hangs up after 20 seconds and asks again. The sign-in must be open again by then, or it hears "already used".
 	saveCtx := context.WithoutCancel(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), s.setupWait)
+	defer cancel()
 	consumed, err := s.store.ConsumeAuthSession(saveCtx, sess.LoginID)
 	if err != nil {
 		log.Printf("poll: use sign-in: %v", err)
@@ -366,7 +371,7 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.prov.EnsureProvisioned(r.Context(), sess.GoogleSub, sess.MachineID, sess.MachineLabel, req.OriginPort, true)
+	res, err := s.prov.EnsureProvisioned(ctx, sess.GoogleSub, sess.MachineID, sess.MachineLabel, req.OriginPort, true)
 	if err != nil {
 		// Reopen session on transient upstream/concurrency failures so the CLI poll can retry seamlessly.
 		var pe PauseError

@@ -53,6 +53,26 @@ func TestSignInSurvivesSlowSetup(t *testing.T) {
 	}
 }
 
+// TestSlowSetupAnswersInTime has something in between that doesn't tell the relay when geminipc hangs up.
+func TestSlowSetupAnswersInTime(t *testing.T) {
+	env := newTestEnv(t, 3, 190)
+	env.srv.setupWait = 50 * time.Millisecond
+	body := approvedSignIn(t, env, "machine-wait-0001")
+	trap(env, map[string]func() error{"CreateTunnel": func() error {
+		time.Sleep(100 * time.Millisecond)
+		return context.DeadlineExceeded
+	}})
+	if w := poll(env, context.Background(), body); w.Code != 502 {
+		t.Errorf("slow: %d %s", w.Code, w.Body)
+	}
+	trap(env, nil)
+	env.srv.setupWait = time.Minute
+	if w := poll(env, context.Background(), body); w.Code != 200 {
+		t.Errorf("again: %d %s", w.Code, w.Body)
+	}
+	checkWorks(t, env, "slow")
+}
+
 func TestSignInWhenFull(t *testing.T) {
 	env := newTestEnv(t, 3, 1)
 	login(t, env, "machine-first-001")
