@@ -324,11 +324,12 @@ WHERE login_id = ? AND status = 'approved' AND expires_at > ?
 	return n == 1, nil
 }
 
-func (s *Store) ReopenAuthSession(ctx context.Context, loginID string) {
-	_, _ = s.db.ExecContext(ctx, `
+func (s *Store) ReopenAuthSession(ctx context.Context, loginID string) error {
+	_, err := s.db.ExecContext(ctx, `
 UPDATE auth_sessions SET status = 'approved'
 WHERE login_id = ? AND status = 'consumed' AND expires_at > ?
 `, loginID, nowISO())
+	return err
 }
 
 func (s *Store) DeleteExpiredAuthSessions(ctx context.Context, olderThan time.Time) (int64, error) {

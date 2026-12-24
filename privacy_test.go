@@ -334,7 +334,7 @@ func TestCleanUpRetriesAndRetention(t *testing.T) {
 
 	// The leftover record still counts, and a fresh failure is left to the request that may still be running.
 	env.google.ident = GoogleIdentity{Sub: "sub-bob", Email: "bob@example.com"}
-	if code, _ := completeLogin(t, env, "bob-machine-0001", "PC"); code != 503 {
+	if code, _ := completeLogin(t, env, "bob-machine-0001", "PC"); code != 409 {
 		t.Errorf("a leftover DNS record was not counted: %d", code)
 	}
 	if err := env.prov.CleanUp(ctx); err != nil || len(env.cf.tunnels) != 1 {

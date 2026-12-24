@@ -303,6 +303,11 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess, err := s.store.GetAuthSession(r.Context(), req.LoginID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		log.Printf("poll: read sign-in: %v", err)
+		writeJSON(w, 500, map[string]string{"error": "could not check the sign-in; try again in a moment"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, 404, map[string]string{"status": "expired", "error": "sign-in session not found"})
 		return
@@ -334,8 +339,15 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	consumed, err := s.store.ConsumeAuthSession(r.Context(), sess.LoginID)
-	if err != nil || !consumed {
+	// geminipc hangs up after 20 seconds and asks again. The state of the sign-in must be right by then.
+	saveCtx := context.WithoutCancel(r.Context())
+	consumed, err := s.store.ConsumeAuthSession(saveCtx, sess.LoginID)
+	if err != nil {
+		log.Printf("poll: use sign-in: %v", err)
+		writeJSON(w, 500, map[string]string{"error": "could not check the sign-in; try again in a moment"})
+		return
+	}
+	if !consumed {
 		writeJSON(w, 410, map[string]string{"status": "expired", "error": "sign-in session was already used"})
 		return
 	}
@@ -346,15 +358,24 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		var pe PauseError
 		if errors.As(err, &pe) || errors.Is(err, ErrClaimLost) ||
 			(!errors.Is(err, ErrMachineLimitReached) && !errors.Is(err, ErrZoneCapacityReached) && !errors.Is(err, ErrUserDisabled) && !errors.Is(err, ErrAccountDeleting)) {
-			s.store.ReopenAuthSession(r.Context(), sess.LoginID)
+			s.reopen(saveCtx, sess.LoginID)
 		}
-		s.writeProvisionError(w, err)
+		// Installed versions ask again after 429 and any 5xx, and give up with the message of any other error.
+		switch {
+		case errors.Is(err, ErrZoneCapacityReached):
+			writeJSON(w, 409, map[string]string{"error": "this sign-in server is full and can't connect more computers right now; try again another day"})
+		case errors.Is(err, ErrClaimLost):
+			writeJSON(w, 503, map[string]string{"error": "this computer was changed at the same time; try again in a moment"})
+		default:
+			s.writeProvisionError(w, err)
+		}
 		return
 	}
 
 	relayToken := "gpc_" + randomHex(32)
 	if err := s.store.SetMachineTokenHash(r.Context(), sess.GoogleSub, sess.MachineID, hashToken(relayToken)); err != nil {
 		log.Printf("save token hash: %v", err)
+		s.reopen(saveCtx, sess.LoginID)
 		writeJSON(w, 500, map[string]string{"error": "could not save machine token"})
 		return
 	}
@@ -367,6 +388,12 @@ func (s *Server) handleAuthPollAPI(w http.ResponseWriter, r *http.Request) {
 		"relay_token":  relayToken,
 		"tunnel_token": res.TunnelToken,
 	})
+}
+
+func (s *Server) reopen(ctx context.Context, loginID string) {
+	if err := s.store.ReopenAuthSession(ctx, loginID); err != nil {
+		log.Printf("reopen sign-in: %v", err)
+	}
 }
 
 func (s *Server) authenticateMachine(r *http.Request) (Machine, User, int, string) {

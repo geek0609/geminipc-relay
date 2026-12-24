@@ -467,8 +467,8 @@ func TestMachineLimitAndZoneCap(t *testing.T) {
 		t.Fatalf("bob machine 1 failed: %d", code)
 	}
 	code, _ = completeLogin(t, env, "bob-machine-0002", "Bob PC 2")
-	if code != 503 {
-		t.Fatalf("expected 503 at global DNS cap, got %d", code)
+	if code != 409 {
+		t.Fatalf("expected 409 at global DNS cap, got %d", code)
 	}
 }
 

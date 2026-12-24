@@ -56,6 +56,13 @@ func (c *trapCF) CreateDNSRecord(ctx context.Context, rec CFDNSRecord) (string, 
 	return id, err
 }
 
+func (c *trapCF) GetTunnelToken(ctx context.Context, id string) (string, error) {
+	if err := c.hit("GetTunnelToken"); err != nil {
+		return "", err
+	}
+	return c.fakeCF.GetTunnelToken(ctx, id)
+}
+
 var errCF = errors.New("cloudflare: 500")
 
 // makeIdle turns every machine into one that the idle cleanup removes.
