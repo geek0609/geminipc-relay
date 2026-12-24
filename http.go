@@ -27,8 +27,8 @@ const (
 	authSessionTTL  = 10 * time.Minute
 	pollIntervalSec = 2
 	authCookieName  = "geminipc_auth"
-	// Sign-ins kept in the database while they wait for a Google account, about 3 MB. A flood shortens how long
-	// one can wait, but can't lock anyone out.
+	// Sign-ins kept in the database while they wait for a Google account, about 3 MB. When full, the oldest is
+	// dropped instead of refusing new ones. That takes 34 IPv4 addresses that send as much as they may.
 	maxOpenSignIns = 5000
 )
 

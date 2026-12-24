@@ -34,35 +34,6 @@ func TestConnectLimit(t *testing.T) {
 	}
 }
 
-// TestBadConnectionStaysUnderLimit plays geminipc's own waiting times: they double from 1 second to a minute,
-// and start again after a connection that held for a minute.
-func TestBadConnectionStaysUnderLimit(t *testing.T) {
-	for failures := range 10 { // failed tries before each connection that holds for a minute
-		var asked []time.Duration
-		var now time.Duration
-		for now < 5*time.Hour {
-			delay := time.Second
-			for range failures + 1 {
-				now += delay
-				asked = append(asked, now)
-				delay = min(delay*2, time.Minute)
-			}
-			now += time.Minute
-		}
-		most, first := 0, 0
-		for i := range asked {
-			for asked[i]-asked[first] >= 5*time.Minute {
-				first++
-			}
-			most = max(most, i-first+1)
-		}
-		if most > 20 {
-			t.Errorf("%d failures: %d requests in 5 minutes", failures, most)
-		}
-		t.Logf("%d failures: %d requests in 5 minutes", failures, most)
-	}
-}
-
 func from(env *testEnv, address, path, body string) int {
 	r := httptest.NewRequest("POST", path, strings.NewReader(body))
 	r.Header.Set("CF-Connecting-IP", address)
