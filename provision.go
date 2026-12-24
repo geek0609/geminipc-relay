@@ -366,7 +366,7 @@ func (p *Provisioner) removeResources(ctx context.Context, m Machine, forceDisco
 		return err
 	}
 	for _, r := range records {
-		if r.ID == m.DNSRecordID || !strings.EqualFold(r.Name, m.Hostname) {
+		if r.ID == m.DNSRecordID || r.Type != "CNAME" { // a setup only makes CNAMEs
 			continue
 		}
 		if err := p.cf.DeleteDNSRecord(ctx, r.ID); err != nil && !errors.Is(err, ErrNotFound) {

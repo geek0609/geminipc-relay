@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -279,7 +280,8 @@ func (c *CloudflareHTTPClient) ListDNSRecords(ctx context.Context, hostname stri
 	if err := c.do(ctx, "GET", fmt.Sprintf("/zones/%s/dns_records?%s", c.zoneID, q.Encode()), nil, &list); err != nil {
 		return nil, err
 	}
-	return list, nil
+	// Callers delete what this returns, so don't rely on Cloudflare's filter alone.
+	return slices.DeleteFunc(list, func(r CFDNSRecord) bool { return !strings.EqualFold(r.Name, hostname) }), nil
 }
 
 func (c *CloudflareHTTPClient) CreateDNSRecord(ctx context.Context, rec CFDNSRecord) (string, error) {

@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +165,48 @@ func TestComputerReturnsDuringCleanup(t *testing.T) {
 		if n := count(t, env, `SELECT COUNT(*) FROM machines WHERE hostname = ?`, host); n != 1 {
 			t.Errorf("%s: the address changed", step)
 		}
+	}
+}
+
+// TestOnlyOwnRecordsAreTouched uses the real client, with a Cloudflare that ignores the filters of a search.
+func TestOnlyOwnRecordsAreTouched(t *testing.T) {
+	var changed []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			changed = append(changed, r.Method+" "+r.URL.Path)
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/cfd_tunnel"):
+			fmt.Fprint(w, `{"success":true,"result":[{"id":"t1","name":"api"},{"id":"t2","name":"geminipc-pc-2"},
+				{"id":"t3","name":"geminipc-pc-1","deleted_at":"2026-01-01T00:00:00Z"},{"id":"t4","name":"geminipc-pc-1"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/dns_records") && r.Method == "GET":
+			fmt.Fprint(w, `{"success":true,"result":[{"id":"d1","type":"CNAME","name":"api.example.org"},
+				{"id":"d2","type":"CNAME","name":"pc-2.example.org"},{"id":"d3","type":"TXT","name":"pc-1.example.org"},
+				{"id":"d4","type":"CNAME","name":"PC-1.example.org"}]}`)
+		default:
+			fmt.Fprint(w, `{"success":true,"result":{"id":"x"}}`)
+		}
+	}))
+	defer ts.Close()
+	env := newTestEnv(t, 3, 190)
+	cf := NewCloudflareHTTPClient("acc", "zone", "token")
+	cf.baseURL = ts.URL
+	env.prov.cf = cf
+	ctx := context.Background()
+
+	m := Machine{UserSub: "gone", MachineID: "gone", Hostname: "pc-1.example.org", TunnelName: "geminipc-pc-1"}
+	if err := env.prov.removeResources(ctx, m, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(changed, ", "); got != "DELETE /accounts/acc/cfd_tunnel/t4, DELETE /zones/zone/dns_records/d4" {
+		t.Errorf("cleanup: %s", got)
+	}
+	changed = nil
+	if _, err := env.prov.ensureDNS(ctx, "pc-3.example.org", "", "t5.cfargotunnel.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(changed, ", "); got != "POST /zones/zone/dns_records" {
+		t.Errorf("setup: %s", got)
 	}
 }
 
