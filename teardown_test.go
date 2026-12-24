@@ -107,18 +107,15 @@ func TestTunnelGoesBeforeItsAddress(t *testing.T) {
 	}
 	checkWorks(t, env, "tunnel in use")
 
-	// The same with a failure at Cloudflare, also when an account is deleted.
+	// The same with a failure at Cloudflare.
 	trap(env, map[string]func() error{"DeleteTunnel": func() error { return errCF }})
 	if n, _ := env.prov.ReapIdle(ctx); n != 0 {
 		t.Errorf("reaped %d", n)
 	}
 	checkWorks(t, env, "tunnel not deleted")
-	m := Machine{Hostname: env.prov.DeriveHostname("sub-alice", "machine-order-001")}
-	m.TunnelName = deriveTunnelName(m.Hostname)
-	if err := env.prov.removeByName(ctx, m); !errors.Is(err, errCF) {
-		t.Errorf("remove by name: %v", err)
+	if err := env.prov.Unlink(ctx, "sub-alice", "machine-order-001", true); !errors.Is(err, errCF) || len(env.cf.dns) != 1 {
+		t.Errorf("logout: %v, %d DNS records", err, len(env.cf.dns))
 	}
-	checkWorks(t, env, "tunnel not deleted by name")
 }
 
 func TestComputerReturnsDuringCleanup(t *testing.T) {

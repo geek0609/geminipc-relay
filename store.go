@@ -871,6 +871,15 @@ WHERE user_sub = ? AND machine_id = ? AND generation = ? AND status = ?
 	return m, nil
 }
 
+// MarkUnfinished makes a claimed machine look like a setup that never finished, so that the next cleanup removes it.
+func (s *Store) MarkUnfinished(ctx context.Context, m Machine) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE machines SET status = 'provisioning', updated_at = ?
+WHERE user_sub = ? AND machine_id = ? AND generation = ?
+`, nowISO(), m.UserSub, m.MachineID, m.Generation)
+	return err
+}
+
 // DeleteInactive forgets machines that were disconnected before cutoff, then accounts without machines.
 // Bans and custom limits stay, because they are decisions about the account.
 func (s *Store) DeleteInactive(ctx context.Context, cutoff time.Time) (int64, error) {

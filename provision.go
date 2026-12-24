@@ -18,6 +18,9 @@ const (
 	defaultIdleReapDays = 3
 	// The privacy policy states this period.
 	inactiveMonths = 12
+	// A setup saves its progress several times and takes well under 3 minutes, even if Cloudflare answers slowly.
+	// geminipc repeats a failed one for up to 10 minutes.
+	unfinishedAfter = 15 * time.Minute
 	// Only permit geminipc's MCP, OAuth discovery/handshake, and signed file-link paths through the tunnel.
 	// geminipc has the same rule (publicPaths in its server.go), so change both together.
 	allowedIngressPathRegex = `^/(\.well-known/|oauth/|mcp/?$|link/)`
@@ -146,7 +149,16 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 	if err != nil {
 		return ProvisionResult{}, err
 	}
-	gen := m.Generation
+	res, err := p.setUp(ctx, m, originPort)
+	if err != nil {
+		p.discardIfRemoved(ctx, m)
+	}
+	return res, err
+}
+
+// setUp creates or repairs the tunnel and DNS record of a machine that was just reserved.
+func (p *Provisioner) setUp(ctx context.Context, m Machine, originPort int) (ProvisionResult, error) {
+	userSub, machineID, gen := m.UserSub, m.MachineID, m.Generation
 
 	// 1. Ensure remotely-managed Cloudflare Tunnel exists.
 	var tun *CFTunnel
@@ -171,9 +183,8 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 			return ProvisionResult{}, err
 		}
 	}
-	gen, err = p.store.RecordTunnel(ctx, userSub, machineID, tun.ID, gen)
+	gen, err := p.store.RecordTunnel(ctx, userSub, machineID, tun.ID, gen)
 	if err != nil {
-		p.discardIfDeleted(ctx, err, m)
 		return ProvisionResult{}, err
 	}
 
@@ -185,7 +196,6 @@ func (p *Provisioner) EnsureProvisioned(ctx context.Context, userSub, machineID,
 	// 3. Ensure single proxied CNAME points to <tunnel_id>.cfargotunnel.com.
 	gen, err = p.pointDNS(ctx, m, tun.ID, gen)
 	if err != nil {
-		p.discardIfDeleted(ctx, err, m)
 		return ProvisionResult{}, err
 	}
 
@@ -211,6 +221,10 @@ func (p *Provisioner) pointDNS(ctx context.Context, m Machine, tunnelID string, 
 		return 0, err
 	}
 	defer unlock()
+	m.Generation = gen
+	if err := p.checkClaim(ctx, m); err != nil {
+		return 0, err
+	}
 	dnsID, err := p.ensureDNS(ctx, m.Hostname, m.DNSRecordID, tunnelID+".cfargotunnel.com")
 	if err != nil {
 		return 0, err
@@ -296,23 +310,45 @@ func (p *Provisioner) deleteTunnel(ctx context.Context, tunnelID string, forceDi
 	return err
 }
 
-// teardownResources removes what a machine has at Cloudflare. The tunnel goes first: if that fails, the computer may
-// still be connected, and without its DNS record it would be unreachable without noticing.
+// teardownResources removes what a machine has at Cloudflare and saves that it is gone.
 // It returns ErrClaimLost if the computer came back meanwhile. Its setup then takes over the DNS record.
 func (p *Provisioner) teardownResources(ctx context.Context, m Machine, forceDisconnect, markReleased bool) error {
+	if err := p.removeResources(ctx, m, forceDisconnect); err != nil {
+		return err
+	}
+	return p.store.ClearMachineResources(ctx, m.UserSub, m.MachineID, m.Generation, markReleased)
+}
+
+// removeResources deletes a machine's tunnel and DNS record. It also looks for them by name, because the ID isn't
+// saved when Cloudflare's answer to creating them was lost.
+// The tunnel goes first: if that fails, the computer may still be connected, and without its DNS record it would be
+// unreachable without noticing.
+func (p *Provisioner) removeResources(ctx context.Context, m Machine, forceDisconnect bool) error {
 	if m.TunnelID != "" {
 		if err := p.deleteTunnel(ctx, m.TunnelID, forceDisconnect); err != nil {
 			return err
 		}
 	}
+	tun, err := p.cf.FindTunnelByName(ctx, m.TunnelName)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err == nil && tun.ID != m.TunnelID {
+		// Checked after the search, so that it can't be the new tunnel of a computer that just came back.
+		if err := p.checkClaim(ctx, m); err != nil {
+			return err
+		}
+		if err := p.deleteTunnel(ctx, tun.ID, forceDisconnect); err != nil {
+			return err
+		}
+	}
+
 	unlock, err := p.lockDNS(ctx, m.Hostname)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if now, err := p.store.GetMachine(ctx, m.UserSub, m.MachineID); errors.Is(err, ErrNotFound) || err == nil && now.Generation != m.Generation {
-		return ErrClaimLost
-	} else if err != nil {
+	if err := p.checkClaim(ctx, m); err != nil {
 		return err
 	}
 	if m.DNSRecordID != "" {
@@ -320,7 +356,31 @@ func (p *Provisioner) teardownResources(ctx context.Context, m Machine, forceDis
 			return err
 		}
 	}
-	return p.store.ClearMachineResources(ctx, m.UserSub, m.MachineID, m.Generation, markReleased)
+	records, err := p.cf.ListDNSRecords(ctx, m.Hostname)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if r.ID == m.DNSRecordID || !strings.EqualFold(r.Name, m.Hostname) {
+			continue
+		}
+		if err := p.cf.DeleteDNSRecord(ctx, r.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkClaim returns ErrClaimLost if another request took over the machine. A deleted machine can't be taken over.
+func (p *Provisioner) checkClaim(ctx context.Context, m Machine) error {
+	now, err := p.store.GetMachine(ctx, m.UserSub, m.MachineID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err == nil && now.Generation != m.Generation {
+		return ErrClaimLost
+	}
+	return err
 }
 
 // ReapIdle frees Cloudflare tunnels and DNS records for machines inactive longer than IdleReapDays,
@@ -409,40 +469,29 @@ func (p *Provisioner) CheckAccount(ctx context.Context, userSub string) error {
 	return err
 }
 
-// removeByName deletes what Cloudflare has under a machine's names. A setup that was cut off may not have saved the IDs.
-func (p *Provisioner) removeByName(ctx context.Context, m Machine) error {
-	tun, err := p.cf.FindTunnelByName(ctx, m.TunnelName)
-	if err == nil {
-		err = p.deleteTunnel(ctx, tun.ID, true)
-	}
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	records, err := p.cf.ListDNSRecords(ctx, m.Hostname)
-	if err != nil {
-		return err
-	}
-	for _, r := range records {
-		if err := p.cf.DeleteDNSRecord(ctx, r.ID); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
-	return nil
-}
-
-// discardIfDeleted removes what a setup just created if the account was deleted meanwhile, because no row points to it any more.
-func (p *Provisioner) discardIfDeleted(ctx context.Context, cause error, m Machine) {
-	if !errors.Is(cause, ErrClaimLost) {
-		return
-	}
+// discardIfRemoved deletes what a failed setup created if its machine was logged out, cleaned up or deleted meanwhile.
+// That cleanup may have been too early to see it. Any other failed setup is repeated by geminipc or removed by CleanUp.
+func (p *Provisioner) discardIfRemoved(ctx context.Context, m Machine) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	u, err := p.store.GetUser(ctx, m.UserSub)
-	if !errors.Is(err, ErrNotFound) && (err != nil || u.DeletingAt == "") {
-		return
+	now, err := p.store.GetMachine(ctx, m.UserSub, m.MachineID)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		err = p.removeResources(ctx, m, true)
+	case err == nil && (now.Status == "revoked" || now.Status == "released"):
+		released := now.Status == "released"
+		if now, err = p.store.ClaimLeftover(ctx, now); err != nil {
+			break
+		}
+		if err = p.teardownResources(ctx, now, true, released); err != nil && !errors.Is(err, ErrClaimLost) {
+			// No ID is saved, so only this status makes CleanUp try again.
+			if serr := p.store.MarkUnfinished(context.WithoutCancel(ctx), now); serr != nil {
+				log.Printf("mark %s for cleanup: %v", now.Hostname, serr)
+			}
+		}
 	}
-	if err := p.removeByName(ctx, m); err != nil {
-		log.Printf("could not remove what was created for a deleted account, host=%s: %v", m.Hostname, err)
+	if err != nil && !errors.Is(err, ErrClaimLost) {
+		log.Printf("could not remove what a setup created for a removed machine, host=%s: %v", m.Hostname, err)
 	}
 }
 
@@ -455,9 +504,6 @@ func (p *Provisioner) FinishDeletion(ctx context.Context, userSub string) error 
 	}
 	for _, m := range machines {
 		if err := p.Unlink(ctx, m.UserSub, m.MachineID, true); err != nil {
-			return err
-		}
-		if err := p.removeByName(ctx, m); err != nil {
 			return err
 		}
 	}
@@ -479,7 +525,7 @@ func (p *Provisioner) CleanUp(ctx context.Context) error {
 		}
 	}
 	now := time.Now()
-	leftovers, err := p.store.ListLeftoverMachines(ctx, now.Add(-10*time.Minute), now.Add(-24*time.Hour))
+	leftovers, err := p.store.ListLeftoverMachines(ctx, now.Add(-10*time.Minute), now.Add(-unfinishedAfter))
 	if err != nil {
 		return err
 	}
