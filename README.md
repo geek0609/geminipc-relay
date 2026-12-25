@@ -102,15 +102,11 @@ Don't open port 8080 to the internet, and keep `127.0.0.1` in the command above.
 
 ### 7. Connect a computer
 
-geminipc uses the relay in `GEMINIPC_API_URL`. Keep the variable set, because geminipc reads it each time it starts.
+On the computer, run this with version 2.3.0 or later of geminipc:
 
-On Windows, run this, then open a new terminal and run `geminipc login`:
+    geminipc login --relay https://api.example.org
 
-    setx GEMINIPC_API_URL https://api.example.org
-
-On macOS and Linux, add this line to your shell's startup file, such as `~/.zshrc` or `~/.bashrc`, then open a new terminal and run `geminipc login`:
-
-    export GEMINIPC_API_URL=https://api.example.org
+geminipc remembers the relay. If you connected this computer with `GEMINIPC_API_URL` before, remove that variable after this sign-in.
 
 A computer that used another relay gets a new address, so add it to Gemini again.
 
